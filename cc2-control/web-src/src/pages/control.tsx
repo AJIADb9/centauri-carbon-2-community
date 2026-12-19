@@ -4,11 +4,12 @@ import { ExhaustGrille } from './exhaust-grille'
 import { CavityFanFloor } from './cavity-fan-floor'
 import { CalibrationTools } from './calibration-tools'
 import { useEffect, useRef, useState } from 'preact/hooks'
-import { ArrowBigDown, ArrowBigLeft, ArrowBigRight, ArrowBigUp } from 'lucide-preact'
+import { ArrowBigDown, ArrowBigLeft, ArrowBigRight, ArrowBigUp, RefreshCw } from 'lucide-preact'
 import { Card, CardHead, Page } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Dot, Pip, Tag } from '@/components/ui/badge'
 import { Input, Select } from '@/components/ui/field'
+import { InfoHint } from '@/components/info-hint'
 import { Icon } from '@/components/icons'
 import { FanSlider, Notice, Warn } from '@/components/shared'
 import { control, errText, notify, post, request } from '@/lib/api'
@@ -33,20 +34,38 @@ const Movement = ({ d, v }: { d: any; v: ReturnType<typeof view> }) => {
   const move = (axis: string, dir: number) => control(`move:${axis}:${dir * step}`)
   // The printer only reports "Manual homing" on its next poll: lock the buttons meanwhile and pull the state early.
   const [homing, setHoming] = useState(false)
+  const [homeOrder, setHomeOrder] = useState<'ALL' | 'YXZ'>('ALL')
+  const homeLock = useRef(false)
   const home = async (axis: string) => {
-    if (homing) return
+    if (!v.idle || homeLock.current) return
+    homeLock.current = true
     setHoming(true)
     if (await control(`home:${axis}`)) {
       setTimeout(refreshPrinter, 400)
       setTimeout(refreshPrinter, 1200)
     }
-    setTimeout(() => setHoming(false), 1500)
+    setTimeout(() => {
+      homeLock.current = false
+      setHoming(false)
+    }, 1500)
   }
   const pad = 'min-h-11 text-xl'
   return (
     <Card class="cc2-movement">
       <CardHead icon="control" title="control.movement" />
-      <Button wide class="min-h-12" disabled={!v.idle || homing} onClick={() => home('ALL')}>
+      <label class="mb-2 grid gap-1 text-xs">
+        <span class="text-muted">{t('control.home_order')}</span>
+        <Select
+          value={homeOrder}
+          disabled={!v.idle || homing}
+          onChange={e => setHomeOrder(e.currentTarget.value === 'YXZ' ? 'YXZ' : 'ALL')}
+        >
+          <option value="ALL">{t('control.home_default')}</option>
+          <option value="YXZ">Y → X → Z</option>
+        </Select>
+      </label>
+      <p class="mb-2 text-xs text-muted">{t('control.home_order_hint')}</p>
+      <Button wide class="min-h-12" disabled={!v.idle || homing} onClick={() => home(homeOrder)}>
         <Icon n="home" />
         {t('common.home_all')}
       </Button>
@@ -475,22 +494,148 @@ const PidCalibration = ({ d }: { d: any }) => {
   )
 }
 
-const Extruder = ({ d, v }: { d: any; v: ReturnType<typeof view> }) => {
+const dumpReasons = {
+  clear: 'control.dump_clear',
+  limit: 'control.dump_limit',
+  not_idle: 'control.dump_not_idle',
+  cold: 'control.dump_cold',
+  busy: 'control.dump_busy',
+  sensor: 'control.dump_sensor',
+  rejected: 'control.dump_rejected',
+  cancelled: 'control.dump_cancelled',
+  emergency: 'control.dump_emergency',
+  recovery: 'control.dump_recovery',
+} as const
+
+type DumpStatus = {
+  running: boolean
+  pushed_mm: number
+  reason: keyof typeof dumpReasons | 'none'
+  owner?: string
+  awaiting_completion?: boolean
+}
+
+const Extruder = ({ d, v, link }: { d: any; v: ReturnType<typeof view>; link: ReturnType<typeof printer.use> }) => {
+  const [checkingHead, setCheckingHead] = useState(false)
+  const head = link.ok ? d?.head_filament : null
+  const headTime = new Date(link.headReadAt)
+  const checkHead = async () => {
+    setCheckingHead(true)
+    try {
+      await refreshPrinter(true)
+    } finally {
+      setCheckingHead(false)
+    }
+  }
   const [len, setLen] = useState('10')
-  const ok = v.idle && Number(d?.extruder?.temperature) >= 170
+  const [dump, setDump] = useState<DumpStatus>()
+  const [changing, setChanging] = useState(false)
+  const update = useRef(0)
+  const owner = useRef<string>()
+  const mounted = useRef(false)
+  const cancelOnExit = (token: string) => {
+    void request('/api/control', {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+      body: `dump_filament:cancel:${token}`,
+      keepalive: true,
+    }).catch(() => {})
+  }
+  useEffect(() => {
+    mounted.current = true
+    const leave = () => {
+      if (owner.current) cancelOnExit(owner.current)
+      owner.current = undefined
+      update.current++
+    }
+    window.addEventListener('pagehide', leave)
+    return () => {
+      mounted.current = false
+      window.removeEventListener('pagehide', leave)
+      leave()
+    }
+  }, [])
+  usePoll(
+    async () => {
+      const version = update.current
+      const token = owner.current
+      let status: DumpStatus
+      if (token) {
+        try {
+          status = await post('/api/control', `dump_filament:heartbeat:${token}`)
+        } catch (err) {
+          if ((err as { status?: number }).status !== 409) throw err
+          status = await request('/api/dump-filament')
+          if (version === update.current) owner.current = undefined
+        }
+      } else {
+        status = await request('/api/dump-filament')
+      }
+      if (version === update.current) {
+        if (!status.running) owner.current = undefined
+        setDump(status)
+      }
+    },
+    1500,
+    { hidden: Boolean(dump?.running && owner.current) }
+  )
+  const changeDump = async (intent: 'start' | 'cancel' | 'retry') => {
+    if (intent === 'start' && !(await ask(t('control.dump_confirm')))) return
+    if (!mounted.current) return
+    setChanging(true)
+    const version = ++update.current
+    const token = owner.current
+    let action = 'dump_filament'
+    if (intent === 'cancel') {
+      owner.current = undefined
+      action = token ? `dump_filament:cancel:${token}` : 'dump_filament:cancel'
+    } else if (intent === 'retry') {
+      action = 'dump_filament:retry_completion'
+    }
+    try {
+      const status: DumpStatus = await post('/api/control', action)
+      if (!mounted.current || version !== update.current) {
+        if (status.owner) cancelOnExit(status.owner)
+        return
+      }
+      owner.current = status.owner
+      setDump(status)
+    } catch (err) {
+      if (mounted.current) notify(tpl('common.rejected_error', { error: errText(err) }), 'error')
+    } finally {
+      if (version === update.current) update.current++
+      if (mounted.current) setChanging(false)
+    }
+  }
+  const temperature = d?.extruder?.temperature
+  const hasTemperature = typeof temperature === 'number' && Number.isFinite(temperature)
+  const disabledReason =
+    v.state === 'Stopping'
+      ? t('substate.stopping')
+      : v.paused
+        ? t('substate.paused')
+        : !v.idle
+          ? t('common.available_when_idle')
+          : !hasTemperature
+            ? t('control.extrusion_temperature_unavailable')
+            : temperature < 170
+              ? tpl('control.extrusion_temperature_low', { temperature: num(temperature) })
+              : ''
+  const recovery = !!d?.recovery?.dump || dump?.reason === 'recovery'
+  const ok = !disabledReason && !dump?.running && !recovery && !changing
   return (
     <Card class="cc2-extruder">
       <CardHead icon="control" title="control.extruder" />
-      {!ok && (
+      {disabledReason && (
         <Notice>
           <span>
             {t('control.extrusion_disabled')}
             <br />
-            <small>{t('control.idle_only_nozzle_temperature_170_c')}</small>
+            <small>{disabledReason}</small>
           </span>
         </Notice>
       )}
-      <div class="my-4 flex items-center gap-2 text-xs">
+      <div class="mt-4 flex flex-wrap items-center gap-2 text-xs">
         {t('control.length')}{' '}
         <Select
           class="w-16"
@@ -504,15 +649,79 @@ const Extruder = ({ d, v }: { d: any; v: ReturnType<typeof view> }) => {
         </Select>{' '}
         mm
       </div>
-      <div class="grid grid-cols-2 gap-2.5">
-        <Button class="min-h-14" disabled={!ok} onClick={() => control(`extrude:${len}`)}>
+      <div class="mt-2 flex flex-wrap items-center gap-x-1.5 gap-y-0 text-xs">
+        <span>
+          {t('control.head_sensor')}{' '}
+          <strong aria-live="polite">
+            {t(head === true ? 'control.head_present' : head === false ? 'control.head_clear' : 'state.unknown')}
+          </strong>
+        </span>
+        <Button
+          class="size-7 min-h-0! px-0! py-0!"
+          variant="ghost"
+          aria-label={t('control.head_check')}
+          title={t('control.head_check')}
+          disabled={checkingHead || changing || dump?.running}
+          onClick={checkHead}
+        >
+          <RefreshCw class="size-3.5 shrink-0" aria-hidden="true" />
+        </Button>
+        {link.headReadAt > 0 && (
+          <time class="text-muted whitespace-nowrap" dateTime={headTime.toISOString()}>
+            {tpl('control.head_read_at', { time: headTime.toLocaleTimeString() })}
+          </time>
+        )}
+      </div>
+      <div class="mt-4 flex flex-wrap items-stretch gap-2">
+        <Button class="min-h-14 flex-1 min-w-fit px-1.5!" disabled={!ok} onClick={() => control(`extrude:${len}`)}>
           <ArrowBigUp {...I} />
           {t('control.extrude')}
         </Button>
-        <Button class="min-h-14" disabled={!ok} onClick={() => control(`extrude:${-Number(len)}`)}>
+        <Button
+          class="min-h-14 flex-1 min-w-fit px-1.5!"
+          disabled={!ok}
+          onClick={() => control(`extrude:${-Number(len)}`)}
+        >
           <ArrowBigDown {...I} />
           {t('control.retract')}
         </Button>
+        <InfoHint
+          data-hint="dump"
+          text={t('control.dump_hint')}
+          label={t('control.dump_help')}
+          action={trigger => (
+            <Button
+              {...trigger}
+              class="min-h-14 flex-1 min-w-fit px-1.5!"
+              disabled={!ok || !dump}
+              onClick={() => changeDump('start')}
+            >
+              {t('control.dump_start')}
+            </Button>
+          )}
+        />
+      </div>
+      <div class="mt-2 flex flex-wrap items-center gap-2 empty:hidden">
+        {dump?.running && (
+          <Button disabled={changing} onClick={() => changeDump('cancel')}>
+            {t('common.cancel')}
+          </Button>
+        )}
+        {dump?.reason === 'recovery' && (
+          <Button
+            disabled={changing || dump.awaiting_completion || d?.recovery?.reboot_pending}
+            onClick={() => changeDump('retry')}
+          >
+            {t('control.dump_retry_completion')}
+          </Button>
+        )}
+        {dump && (dump.running || dump.reason !== 'none') && (
+          <span role="status">
+            {tpl('control.dump_progress', { mm: dump.pushed_mm })}
+            {dump.awaiting_completion && ` ${t('control.pid_running')}`}
+            {!dump.running && dump.reason !== 'none' && ` ${t(dumpReasons[dump.reason])}`}
+          </span>
+        )}
       </div>
     </Card>
   )
@@ -776,7 +985,7 @@ export const Control = () => {
         </div>
       </div>
       <div class="cc2-control-calibrations mt-3.5 grid items-stretch gap-3.5 cc2-xl:grid-cols-3">
-        <Extruder d={d} v={v} />
+        <Extruder d={d} v={v} link={link} />
         <PidCalibration d={d} />
         <Card class="cc2-machine">
           <CardHead icon="settings" title="control.machine" />
@@ -807,7 +1016,7 @@ export const Control = () => {
             </Button>
             <Button
               class="min-h-11 gap-2"
-              disabled={!v.idle}
+              disabled={!v.idle && !d?.recovery?.dump}
               onClick={() => control('system:heaters_off', t('common.turn_all_heaters_off'))}
             >
               <Icon n="temp" class="text-cyan" />

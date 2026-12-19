@@ -7,7 +7,7 @@
 /* Owned by the HTTP/MQTT event loop; workers never access this cache. */
 enum uds_field { U_ET,U_EG,U_BT,U_BG,U_CF,U_HF,U_PF,U_AF,
  U_CRPM,U_HRPM,U_PRPM,U_ARPM,U_SPEED_FACTOR,U_FLOW_FACTOR,
- U_LIVE_SPEED,U_PROGRESS,U_LAYER,U_DURATION,U_TOTAL_DURATION,U_Z_OFFSET,U_FILAMENT_USED,U_CANVAS_CHANNEL,U_CAVITY_MODE,U_PRESSURE_ADVANCE,U_FIELDS };
+ U_LIVE_SPEED,U_PROGRESS,U_LAYER,U_DURATION,U_TOTAL_DURATION,U_Z_OFFSET,U_FILAMENT_USED,U_CANVAS_CHANNEL,U_CAVITY_MODE,U_PRESSURE_ADVANCE,U_MACHINE_SUB_STATUS,U_FIELDS };
 #define UDS_CANVAS_JSON_MAX 4096
 typedef struct {
  uint32_t present;
@@ -51,6 +51,9 @@ typedef struct {
  /* print_stats.state: printing, paused, complete, cancelled, error or standby. */
  char print_state[16];
  int have_print_state;
+ struct timespec print_state_at, motion_value_at[U_FIELDS];
+ cc2_stop_report stop_report; /* Survives EOF after a valid frame. */
+ int stop_report_older;
  /* Counts the times the running print's values were dropped (uds_forget_job): a new print or another file. */
  unsigned long job_resets;
  /* bed_mesh.profile_name: the mesh the printer applies now ("" when cleared). */
@@ -79,9 +82,12 @@ void uds_console_lease(uds_client *c);
 void uds_init(uds_client *c);
 void uds_close(uds_client *c);
 void uds_tick(uds_client *c,const char *path);
-void uds_process(uds_client *c);
+/* Returns 1 at a frame boundary with no unread bytes, 0 while input is
+ * pending or incomplete, and -1 when the read disconnects the stream. */
+int uds_process(uds_client *c);
 int uds_fresh(const uds_client *c);
 int uds_value(const uds_client *c,enum uds_field field,double *out);
+const char *uds_recent_print_state(const uds_client *c);
 const char *uds_print_state(const uds_client *c);
 const char *uds_mesh_profile(const uds_client *c);
 int uds_message(uds_client *c,const char *json,size_t length);

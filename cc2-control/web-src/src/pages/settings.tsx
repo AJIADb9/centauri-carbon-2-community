@@ -7,6 +7,7 @@ import { Tag } from '@/components/ui/badge'
 import { Input, PasswordInput, Select, Switch } from '@/components/ui/field'
 import { Tabs } from '@/components/ui/tabs'
 import { GithubIcon } from '@/components/github-icon'
+import { FirmwareVersionRows } from '@/components/firmware-versions'
 import { Activity, Info, Link, Palette, Plug, RefreshCw, Undo2, Archive, FileDown } from 'lucide-preact'
 import { errText, notify, post, request } from '@/lib/api'
 import { collectDiagnostics } from '@/lib/diagnostics'
@@ -14,6 +15,7 @@ import {
   setPersistentCamera,
   PRINTER_NAME_DEFAULT,
   printerName,
+  preferencesRecovery,
   printerNameValid,
   savePrinterName,
   detectLanguage,
@@ -23,15 +25,16 @@ import {
   setLanguage,
   setTheme,
   t,
-  THEMES,
+  THEME_CHOICES,
   theme,
   tpl,
 } from '@/lib/i18n'
+import { appearance, selectTheme } from '@/lib/appearance'
 import { QUICK_DEFAULTS, saveQuickActions } from '@/lib/quick'
 import { ls } from '@/lib/store'
 import { spools, refreshSpools, refusalText, saveSpoolmanConfig } from '@/lib/spools'
 import { usePoll } from '@/lib/poll'
-import { refreshRfidLifecycle, rfidLifecycle } from '@/lib/rfid-lifecycle'
+import { refreshRfidLifecycle, rfidHostRecord, rfidLifecycle } from '@/lib/rfid-lifecycle'
 import {
   pandabreath,
   pandabreathDefaultHost,
@@ -41,9 +44,19 @@ import {
   setPandaBreathFirmware,
   setPandaBreathHost,
 } from '@/lib/pandabreath'
-import { health, nav, openSettings, type SettingsTab, refreshHealth, refreshSetup } from '@/lib/state'
+import {
+  cameraUrlSetting,
+  health,
+  nav,
+  openAppearance,
+  openSettings,
+  type SettingsTab,
+  refreshHealth,
+  refreshSetup,
+} from '@/lib/state'
 import { RememberLan } from '@/components/remember-lan'
-import { forgetLanCode } from '@/lib/lan-code'
+import { experimental, refreshExperiments, type ExperimentState } from '@/lib/experiments'
+import { forgetLanCode, rememberedLan, lanRequest, useLanCode } from '@/lib/lan-code'
 import { Updates } from './Updates'
 import { Backup } from './Backup'
 import { Experiments } from './Experiments'
@@ -200,12 +213,164 @@ const SpoolmanIntegration = () => {
   )
 }
 
+const NativePopupsIntegration = () => {
+  const { data, ok } = experimental.use()
+  const [code, setCode, clearCode] = useLanCode()
+  const remembered = rememberedLan.use().code
+  const [busy, setBusy] = useState(false)
+  const changing = useRef(false)
+  if (typeof data?.native_popups_supported !== 'boolean') return null
+  const supported = data.native_popups_supported
+  const allowed = ok && supported && data.ready && data.native_popups_editable && !!code.trim()
+  const toggle = async () => {
+    if (!allowed || changing.current) return
+    changing.current = true
+    setBusy(true)
+    try {
+      const updated: ExperimentState = await lanRequest('/api/experiments', code, {
+        body: data.native_popups ? 'native-popups:off' : 'native-popups:on',
+      })
+      if (!updated.native_popups_supported || updated.native_popups !== !data.native_popups)
+        throw new Error(t('settings.display_popups_unavailable'))
+      experimental.set({ data: updated, ok: true })
+      clearCode()
+      notify(t('experiments.saved'))
+    } catch (error) {
+      notify(errText(error), 'error')
+      await refreshExperiments()
+    } finally {
+      changing.current = false
+      setBusy(false)
+    }
+  }
+  return (
+    <div class="my-3 grid items-center gap-2.5 cc2-md:grid-cols-[230px_1fr_auto]" aria-busy={busy}>
+      <b>{t('settings.display_popups')}</b>
+      <div class="min-w-0">
+        <p class="text-muted">{t('settings.display_popups_hint')}</p>
+        {ok && !supported ? (
+          <small class="block text-amber" role="status">
+            {t('settings.display_popups_unrecognized')}
+          </small>
+        ) : !ok || !data.native_popups_editable || !data.ready ? (
+          <small class="text-muted">{t('settings.display_popups_unavailable')}</small>
+        ) : !remembered ? (
+          <label class="mt-2 block max-w-xs" htmlFor="popup-lan">
+            {t('settings.lan_access_code')}
+            <PasswordInput
+              class="mt-1"
+              id="popup-lan"
+              value={code}
+              disabled={busy}
+              onInput={e => setCode(e.currentTarget.value)}
+              autoComplete="off"
+            />
+          </label>
+        ) : null}
+      </div>
+      <fieldset disabled={busy || !allowed} class="min-w-0 disabled:opacity-50">
+        <Switch on={data.native_popups === true} label={t('settings.display_popups')} onClick={toggle} />
+      </fieldset>
+    </div>
+  )
+}
+
+// The server offers only a reversible host-side repair. No action here
+// may dispatch activation, restore, live tag capture or a reboot.
+const RfidReconcile = () => {
+  const { data } = rfidLifecycle.use()
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState<Parameters<typeof t>[0] | ''>('')
+  const mounted = useRef(true)
+  const lock = useRef(false)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
+  const here = () => {
+    const current = rfidLifecycle.get().data
+    return (
+      mounted.current &&
+      location.hash === '#settings/integrations' &&
+      current?.recovery_required === true &&
+      current.reconcile_available === true &&
+      !current.reconcile_pending &&
+      !current.busy &&
+      !current.reboot_required
+    )
+  }
+  const check = async () => {
+    if (lock.current || !here()) return
+    lock.current = true
+    setBusy(true)
+    setMessage('')
+    let applied = false
+    try {
+      const offer = await post('/api/rfid/lifecycle/action', 'reconcile-check')
+      let status = offer?.status
+      if (status === 'ready') {
+        if (!here() || typeof offer.token !== 'string' || !/^[0-9a-f]{32}$/.test(offer.token)) {
+          setMessage('rfid.reconcile_hold')
+          return
+        }
+        if (!(await ask(t('rfid.reconcile_confirm'), true, undefined, t('rfid.reconcile')))) return
+        if (!here()) return
+        applied = true
+        const result = await post('/api/rfid/lifecycle/action', 'reconcile-apply:' + offer.token)
+        status = result?.status
+      }
+      if (!mounted.current) return
+      if (status === 'reboot') setMessage('rfid.reconcile_reboot')
+      else if (status === 'busy' || status === 'changed') setMessage('rfid.reconcile_busy')
+      else if (status === 'interrupted') setMessage('rfid.reconcile_interrupted')
+      else if (status === 'backup') setMessage('rfid.reconcile_backup')
+      else if (applied && status === 'uncertain') setMessage('rfid.reconcile_uncertain')
+      else setMessage('rfid.reconcile_hold')
+    } catch (e) {
+      if (mounted.current) {
+        setMessage(applied ? 'rfid.reconcile_uncertain' : 'rfid.reconcile_hold')
+        notify(errText(e), 'error')
+      }
+    } finally {
+      if (mounted.current) {
+        await refreshRfidLifecycle()
+        if (mounted.current) setBusy(false)
+      }
+      lock.current = false
+    }
+  }
+  const pending = data?.reconcile_pending || message === 'rfid.reconcile_reboot'
+  return (
+    <div data-rfid-reconciliation class="grid justify-items-start gap-3">
+      <p role="status" data-rfid-lifecycle class="text-sm text-muted">
+        {t(pending ? 'rfid.reconcile_reboot' : message || 'rfid.reconcile_hint')}
+      </p>
+      {!pending && message !== 'rfid.reconcile_uncertain' && (
+        <Button data-rfid-reconcile disabled={busy || data?.busy || data?.reboot_required} onClick={() => void check()}>
+          {t('rfid.reconcile')}
+        </Button>
+      )}
+    </div>
+  )
+}
+
 const CanvasFirmware = () => {
   const { data } = rfidLifecycle.use()
   const [busy, setBusy] = useState(false)
   const lock = useRef(false)
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
   if (!data?.installed) return null
-  const available = data.metadata_valid && !data.recovery_required && !data.reboot_required
+  const review = data.recovery_required || data.rfid_isolated || data.reconcile_pending
+  const reconcile = data.reconcile_available === true && data.recovery_required === true
+  const available = data.metadata_valid && !review && !data.reboot_required
   const action =
     available &&
     (data.phase === 5
@@ -217,8 +382,9 @@ const CanvasFirmware = () => {
           : (data.retry_required || data.result === 1) && [1, 2, 4, 7, 9].includes(data.phase)
             ? 'resume'
             : null)
+  const hostRecord = rfidHostRecord(data)
   const continueValidation = action === 'resume' && [1, 2].includes(data.phase) && data.result !== 1
-  const message = data.recovery_required
+  const message = review
     ? 'rfid.lifecycle_recovery'
     : busy || data.busy
       ? 'rfid.lifecycle_working'
@@ -262,7 +428,23 @@ const CanvasFirmware = () => {
                 ? 'rfid.lifecycle_validation_confirm'
                 : 'rfid.lifecycle_confirm'
       // Activation blocks printer changes until it completes and cannot be cancelled: warn, and focus Cancel.
-      if (!(await ask(t(confirmation), action === 'activate'))) return
+      if (action === 'restore') {
+        if (!hostRecord) return
+        const warning = [t('rfid.rewrite_warning'), t(confirmation)].join('\n\n')
+        if (!(await ask(warning, true, undefined, t(label)))) return
+        // Never submit an old confirmation after navigation or a change of state.
+        const current = await request('/api/rfid/lifecycle')
+        if (
+          rfidHostRecord(current) !== hostRecord ||
+          rfidHostRecord(rfidLifecycle.get().data) !== hostRecord ||
+          !mounted.current ||
+          location.hash !== '#settings/integrations'
+        ) {
+          notify(t('rfid.check_unknown'), 'error')
+          await refreshRfidLifecycle()
+          return
+        }
+      } else if (!(await ask(t(confirmation), action === 'activate'))) return
       await post('/api/rfid/lifecycle/action', action)
       await refreshRfidLifecycle()
     } catch (e) {
@@ -275,16 +457,40 @@ const CanvasFirmware = () => {
   return (
     <Card data-canvas-firmware>
       <CardHead icon="settings" title="rfid.canvas_firmware" />
-      {message && (
+      {!reconcile && message && (
         <p role="status" data-rfid-lifecycle class="mb-2 text-sm text-muted">
           {t(message)}
         </p>
       )}
-      {action && (
+      {reconcile ? (
+        <RfidReconcile />
+      ) : action === 'restore' ? (
+        <div class="grid justify-items-start gap-3" data-rfid-host>
+          <p role="status" class="text-sm text-muted">
+            {t('rfid.host_only')}
+          </p>
+          <Button
+            data-rfid-check
+            disabled={busy || !hostRecord}
+            onClick={() => {
+              location.hash = '#canvas/rfid'
+            }}
+          >
+            {t('rfid.check_read')}
+          </Button>
+          <details key={hostRecord || 'unavailable'} class="w-full border-t border-edge pt-2" data-rfid-advanced>
+            <summary class="cursor-pointer text-sm text-muted">{t('rfid.firmware_options')}</summary>
+            <p class="my-2 text-sm text-amber">{t('rfid.rewrite_warning')}</p>
+            <Button data-rfid-restore variant="danger" disabled={busy || !hostRecord} onClick={() => void run()}>
+              {t(label)}
+            </Button>
+          </details>
+        </div>
+      ) : action ? (
         <Button disabled={busy || data.busy} onClick={() => void run()}>
           {t(label)}
         </Button>
-      )}
+      ) : null}
     </Card>
   )
 }
@@ -353,6 +559,7 @@ const Integrations = () => {
       <CanvasFirmware />
       <CardHead icon="plug" title="settings.integrations" sub="settings.service_configuration_for_local" />
       <SpoolmanIntegration />
+      <NativePopupsIntegration />
       <div class={row}>
         <b>{t('settings.panda_breath_compatibility')}</b>
         <span class="text-muted">{t('settings.read_only_compatibility_endpoint')}</span>
@@ -470,9 +677,51 @@ const PrinterName = () => {
   )
 }
 
+const CameraUrl = () => {
+  const [saved, setSaved] = useState(cameraUrlSetting.get)
+  const [value, setValue] = useState(saved)
+  const valid = cameraUrlSetting.valid(value)
+  const save = () => {
+    if (!valid) return
+    cameraUrlSetting.save(value)
+    setSaved(cameraUrlSetting.get())
+    setValue(cameraUrlSetting.get())
+  }
+  return (
+    <div class="mt-3 grid gap-1.5 border-t border-edge pt-3">
+      <label for="camera-url" class="text-xs font-semibold">
+        {t('settings.camera_url')}
+      </label>
+      <div class="flex flex-wrap items-center gap-2">
+        <Input
+          id="camera-url"
+          class="max-w-xs"
+          value={value}
+          placeholder="/camera/"
+          spellcheck={false}
+          autocapitalize="off"
+          aria-invalid={!valid}
+          aria-describedby="camera-url-hint"
+          onInput={e => setValue(e.currentTarget.value)}
+          onKeyDown={e => e.key === 'Enter' && save()}
+        />
+        <Button onClick={save} disabled={!valid || value.trim() === saved}>
+          {t('settings.save_address')}
+        </Button>
+      </div>
+      <small id="camera-url-hint" class={cn('text-xs', valid ? 'text-muted' : 'text-amber')}>
+        {t('settings.camera_url_hint')}
+      </small>
+    </div>
+  )
+}
+
 const Appearance = () => {
+  const recovered = preferencesRecovery.use().recovered
   const lang = i18n.get().lang,
     mode = theme.use().mode
+  const [cameraRevision, setCameraRevision] = useState(0)
+  const customThemes = appearance.use().doc.themes
   const restore = async () => {
     if (!(await ask(t('settings.restore_interface_preferences'), true))) return
     try {
@@ -482,7 +731,10 @@ const Appearance = () => {
       return
     }
     await setPersistentCamera(false)
+    cameraUrlSetting.save('')
+    setCameraRevision(value => value + 1)
     ;['cc2-language', 'cc2-theme'].forEach(ls.del)
+    selectTheme('dark')
     setTheme('dark', true)
     await setLanguage(detectLanguage(), true)
     notify(t('settings.interface_preferences_restored'))
@@ -505,16 +757,42 @@ const Appearance = () => {
           </label>
           <label class={lab}>
             {t('settings.theme')}
-            <Select class="mt-1.5" value={mode} onChange={e => setTheme(e.currentTarget.value, true)}>
-              {THEMES.map(x => (
+            <Select
+              class="mt-1.5"
+              value={mode}
+              onChange={e => {
+                const value = e.currentTarget.value
+                selectTheme(value)
+                setTheme(value, true)
+              }}
+            >
+              {THEME_CHOICES.map(x => (
                 <option key={x.id} value={x.id}>
                   {x.key ? t(x.key) : x.label}
+                </option>
+              ))}
+              {customThemes.map(x => (
+                <option key={x.id} value={x.id}>
+                  {x.name}
                 </option>
               ))}
             </Select>
           </label>
         </div>
+        {recovered && (
+          <p role="status" class="mt-2 text-sm text-amber">
+            {t('settings.preferences_recovered')}
+          </p>
+        )}
         <PrinterName />
+        <CameraUrl key={cameraRevision} />
+        <div class="mt-3 flex flex-wrap items-center gap-2 border-t border-edge pt-3">
+          <p class="mr-auto text-xs text-muted">{t('settings.appearance_studio_hint')}</p>
+          <Button onClick={() => openAppearance('overview')}>
+            <Palette {...G} />
+            {t('settings.open_appearance_studio')}
+          </Button>
+        </div>
       </Card>
       <div class="mt-3 flex flex-wrap items-center gap-3 border-t border-edge pt-3">
         <div class="mr-auto">
@@ -601,8 +879,9 @@ export const Settings = () => {
             <Card>
               <CardHead icon="info" title="settings.about" />
               <p class="mb-4 max-w-2xl text-[13px] leading-relaxed">{t('settings.cc2_control_is_the_local_control')}</p>
-              <div class="grid max-w-2xl grid-cols-[190px_1fr] gap-2 text-xs">
+              <div class="grid min-w-0 max-w-2xl grid-cols-1 gap-2 text-xs cc2-sm:grid-cols-[190px_minmax(0,1fr)]">
                 <Kv k="settings.version" v={h?.version || '—'} />
+                <FirmwareVersionRows />
                 <Kv
                   text="GitHub"
                   v={

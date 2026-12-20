@@ -5307,9 +5307,13 @@ static int serve_packed_index(int fd, const char *path, const char *request, int
     sha256_state hash;
     char etag[67];
     sha256_init(&hash);
-    if (plain_size > WEB_INDEX_MAX_BYTES)
-        respond_web_file_too_large(fd, &index_too_large_logged, "web/index.html", "1 MiB", head);
-    else if (!plain_size ||
+    if (plain_size > WEB_INDEX_MAX_BYTES) {
+        /* ISIZE alone can be bogus during replacement. Validate without sending any decoded bytes. */
+        if (web_gzip_payload_fits(packed, length, crc, plain_size))
+            respond_web_file_too_large(fd, &index_too_large_logged, "web/index.html", "1 MiB", head);
+        else
+            index_unavailable(fd, head);
+    } else if (!plain_size ||
              !(gzip ? web_gzip_payload_fits(packed, length, crc, plain_size)
                     : cc2_gzip_decode(packed, length, crc, plain_size, index_hash_chunk, &hash)))
         index_unavailable(fd, head);

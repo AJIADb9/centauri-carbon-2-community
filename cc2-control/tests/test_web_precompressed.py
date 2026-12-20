@@ -217,6 +217,13 @@ with tempfile.TemporaryDirectory(prefix="cc2-gzip-") as temporary:
         index_gz.write_bytes(b"\x00" * (1024 * 1024 + 1))
         status, _, data = fetch(port, "/", GZIP)
         assert status == 500 and b"1 MiB" in data
+        # A torn member can happen to end with bytes that look like an oversized ISIZE.
+        for torn in (packed(PAGE)[:-4] + len(big).to_bytes(4, "little"), packed(big)[:-9] + packed(big)[-8:]):
+            index_gz.write_bytes(torn)
+            for headers in (GZIP, ()):
+                status, _, data = fetch(port, "/", headers)
+                assert status == 503 and b"being replaced" in data, (status, data)
+
         index_gz.write_bytes(damaged_in_the_middle(PAGE))
         for headers in (GZIP, ()):
             status, _, data = fetch(port, "/", headers)

@@ -140,10 +140,14 @@ def load_cc2_control(component,manifest_path):
  return component,manifest
 
 def install_cc2_control(root,component,manifest):
- for relative,destination in cc2_control_destinations(root,manifest).items():
+ destinations=cc2_control_destinations(root,manifest)
+ for relative,destination in destinations.items():
   destination.parent.mkdir(parents=True,exist_ok=True)
   shutil.copy2(component/relative,destination)
   os.chmod(destination,int(manifest['files'][relative]['mode'],8))
+ plain,packed='web/index.html','web/index.html.gz'
+ obsolete=packed if plain in destinations else plain
+ (root/'opt/inst/cc2-control'/obsolete).unlink(missing_ok=True)
  rc=root/'etc/rc.d';rc.mkdir(parents=True,exist_ok=True)
  for name in ('S98cc2-control','K10cc2-control'):
   link=rc/name

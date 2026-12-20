@@ -96,19 +96,19 @@ def cc2_control_files(files):
  updates=tuple(k for k in CC2_UPDATE_FILES if k in files)
  if len(updates)!=len(CC2_UPDATE_FILES):
   raise RuntimeError('Missing or incomplete CC2 Control updater component')
- return CC2_CONTROL_FILES+updates+tuple(locales)
+ pages=tuple(name for name in ('web/index.html', 'web/index.html.gz') if name in files)
+ if len(pages)!=1:
+  raise RuntimeError('CC2 Control requires exactly one start page')
+ return tuple(name for name in CC2_CONTROL_FILES if name!='web/index.html')+pages+updates+tuple(locales)
 
 def cc2_control_destinations(root,manifest):
  app=root/'opt/inst/cc2-control'
  destinations={
-  'cc2-control':app/'cc2-control', 'web/index.html':app/'web/index.html',
   'defaults/material-presets.json':app/'defaults/material-presets.json',
   'start.sh':app/'start.sh', 'launch.sh':app/'launch.sh',
   'cc2-control.init':root/'etc/init.d/cc2-control', 'cc2-configure':root/'usr/bin/cc2-configure',
  }
- for relative in cc2_control_files(manifest['files'])[len(CC2_CONTROL_FILES):]:
-  destinations[relative]=app/relative
- return destinations
+ return {relative:destinations.get(relative,app/relative) for relative in cc2_control_files(manifest['files'])}
 
 def cc2_control_version():
  """VERSION of the pinned source snapshot; the archive hash is checked before it is trusted."""

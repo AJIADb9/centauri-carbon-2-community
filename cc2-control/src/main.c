@@ -5171,32 +5171,63 @@ static uint32_t little_endian32(const unsigned char *p) {
    or times, so a copy replaced or damaged in place, with or without a restart of the service, is checked anew.
    16 entries cover the start page and every locale file. */
 #define WEB_GZIP_CHECKED 16
-static struct { uint32_t copy_crc, copy_size, plain_crc, plain_size; int fits, used; } web_gzip_checked[WEB_GZIP_CHECKED];
+enum web_gzip_result { WEB_GZIP_UNUSED, WEB_GZIP_INVALID, WEB_GZIP_VALID, WEB_GZIP_HASHED };
+static struct {
+    uint32_t copy_crc, copy_size, plain_crc, plain_size;
+    enum web_gzip_result result;
+    char plain_sha256[65];
+} web_gzip_checked[WEB_GZIP_CHECKED];
 static unsigned web_gzip_checked_next;
 static pthread_mutex_t web_gzip_checked_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static int web_gzip_payload_fits(const unsigned char *data, size_t size, uint32_t crc, size_t plain_size) {
+static int index_hash_chunk(void *context, const unsigned char *data, size_t size) {
+    sha256_update(context, data, size);
+    return 1;
+}
+
+/* When requested, cache the identity digest with validation so either encoding can prime the next request. */
+static int web_gzip_payload_fits(const unsigned char *data, size_t size, uint32_t crc, size_t plain_size,
+                                 char *plain_sha256) {
     uint32_t copy_crc = cc2_crc32_update(0, data, size);
     pthread_mutex_lock(&web_gzip_checked_lock);
     for (unsigned i = 0; i < WEB_GZIP_CHECKED; i++) {
-        if (web_gzip_checked[i].used && web_gzip_checked[i].copy_crc == copy_crc &&
+        enum web_gzip_result result = web_gzip_checked[i].result;
+        if (result != WEB_GZIP_UNUSED && web_gzip_checked[i].copy_crc == copy_crc &&
             web_gzip_checked[i].copy_size == (uint32_t)size && web_gzip_checked[i].plain_crc == crc &&
             web_gzip_checked[i].plain_size == (uint32_t)plain_size) {
-            int fits = web_gzip_checked[i].fits;
+            if (plain_sha256 && result == WEB_GZIP_VALID) continue;
+            if (plain_sha256 && result == WEB_GZIP_HASHED)
+                memcpy(plain_sha256, web_gzip_checked[i].plain_sha256, sizeof(web_gzip_checked[i].plain_sha256));
             pthread_mutex_unlock(&web_gzip_checked_lock);
-            return fits;
+            return result != WEB_GZIP_INVALID;
         }
     }
     pthread_mutex_unlock(&web_gzip_checked_lock);
-    int fits = cc2_gzip_unpacks_to(data, size, crc, plain_size);
+
+    int fits;
+    if (plain_sha256) {
+        sha256_state hash;
+        sha256_init(&hash);
+        fits = cc2_gzip_decode(data, size, crc, plain_size, index_hash_chunk, &hash);
+        if (fits) sha256_hex(&hash, plain_sha256);
+    } else {
+        fits = cc2_gzip_unpacks_to(data, size, crc, plain_size);
+    }
+
     pthread_mutex_lock(&web_gzip_checked_lock);
     unsigned at = web_gzip_checked_next++ % WEB_GZIP_CHECKED;
     web_gzip_checked[at].copy_crc = copy_crc;
     web_gzip_checked[at].copy_size = (uint32_t)size;
     web_gzip_checked[at].plain_crc = crc;
     web_gzip_checked[at].plain_size = (uint32_t)plain_size;
-    web_gzip_checked[at].fits = fits;
-    web_gzip_checked[at].used = 1;
+    web_gzip_checked[at].result = WEB_GZIP_INVALID;
+    if (fits) {
+        web_gzip_checked[at].result = WEB_GZIP_VALID;
+        if (plain_sha256) {
+            memcpy(web_gzip_checked[at].plain_sha256, plain_sha256, sizeof(web_gzip_checked[at].plain_sha256));
+            web_gzip_checked[at].result = WEB_GZIP_HASHED;
+        }
+    }
     pthread_mutex_unlock(&web_gzip_checked_lock);
     return fits;
 }
@@ -5222,7 +5253,7 @@ static unsigned char *web_gzip_twin(const char *path, uint32_t crc, size_t plain
         if (data && (fread(data, 1, size, file) != size || fstat(fileno(file), &after) != 0 ||
                      !same_file_state(&info, &after) || data[0] != 0x1f || data[1] != 0x8b || data[2] != 8 ||
                      little_endian32(data + size - 8) != crc || little_endian32(data + size - 4) != (uint32_t)plain_size ||
-                     !web_gzip_payload_fits(data, size, crc, plain_size))) {
+                     !web_gzip_payload_fits(data, size, crc, plain_size, NULL))) {
             free(data);
             data = NULL;
         }
@@ -5264,17 +5295,12 @@ static void index_unavailable(int fd, int head) {
     respond(fd, 503, "Service Unavailable", "application/json; charset=utf-8", head ? NULL : error, strlen(error));
 }
 
-static int index_hash_chunk(void *context, const unsigned char *data, size_t size) {
-    sha256_update(context, data, size);
-    return 1;
-}
-
 static int index_send_chunk(void *context, const unsigned char *data, size_t size) {
     return send_all(*(int *)context, (const char *)data, size) == 0;
 }
 
 /* New installations store only the gzip member. Read one compressed snapshot so a replacement cannot
-   change the body after validation. For identity, hash the decoded chunks first and replay them for GET. */
+   change the body after validation. The cached identity digest avoids decoding again until sending a GET body. */
 static int serve_packed_index(int fd, const char *path, const char *request, int head) {
     FILE *file = fopen(path, "rb");
     if (!file) return 0;
@@ -5304,22 +5330,18 @@ static int serve_packed_index(int fd, const char *path, const char *request, int
     uint32_t crc = little_endian32(packed + length - 8);
     size_t plain_size = little_endian32(packed + length - 4);
     int gzip = accepts_gzip(request);
-    sha256_state hash;
-    char etag[67];
-    sha256_init(&hash);
+    char plain_sha256[65], etag[67];
     if (plain_size > WEB_INDEX_MAX_BYTES) {
         /* ISIZE alone can be bogus during replacement. Validate without sending any decoded bytes. */
-        if (web_gzip_payload_fits(packed, length, crc, plain_size))
+        if (web_gzip_payload_fits(packed, length, crc, plain_size, NULL))
             respond_web_file_too_large(fd, &index_too_large_logged, "web/index.html", "1 MiB", head);
         else
             index_unavailable(fd, head);
-    } else if (!plain_size ||
-             !(gzip ? web_gzip_payload_fits(packed, length, crc, plain_size)
-                    : cc2_gzip_decode(packed, length, crc, plain_size, index_hash_chunk, &hash)))
+    } else if (!plain_size || !web_gzip_payload_fits(packed, length, crc, plain_size, plain_sha256)) {
         index_unavailable(fd, head);
-    else {
+    } else {
         if (gzip) index_bytes_etag(packed, length, etag);
-        else index_etag(&hash, etag);
+        else snprintf(etag, sizeof(etag), "\"%s\"", plain_sha256);
         if (index_headers(fd, request, gzip ? length : plain_size, etag, gzip ? "gzip" : NULL) && !head) {
             if (gzip) (void)send_all(fd, (const char *)packed, length);
             else (void)cc2_gzip_decode(packed, length, crc, plain_size, index_send_chunk, &fd);

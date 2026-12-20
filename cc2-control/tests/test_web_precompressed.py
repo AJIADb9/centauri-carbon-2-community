@@ -250,6 +250,20 @@ with tempfile.TemporaryDirectory(prefix="cc2-gzip-") as temporary:
                     header, body = response.read().split(b"\r\n\r\n", 1)
                 assert header.startswith(b"HTTP/1.1 200") and body == b""
 
+        # Warm the cache via gzip, then validate and fetch identity. A same-length
+        # replacement must invalidate the old digest, and rolling back restores it.
+        replacement = packed(changed)
+        assert len(changed) == len(PAGE)
+        for member, body, previous in ((replacement, changed, PAGE), (gz, PAGE, changed)):
+            index_gz.write_bytes(member)
+            expect_gzip(port, "/", body, member, GZIP, "prime identity cache via gzip")
+            status, got, data = fetch(port, "/", (("If-None-Match", tag(previous)),), method="HEAD")
+            assert status == 200 and got["etag"] == tag(body) and data == b"", (status, got)
+            status, got, data = fetch(port, "/", (("If-None-Match", tag(body)),))
+            assert status == 304 and got["etag"] == tag(body) and data == b"", (status, got)
+            got = expect_plain(port, "/", body, (), "identity after gzip replacement")
+            assert got["etag"] == tag(body), got
+
         big_locale = b'{"a":"' + b"b" * 262144 + b'"}'
         locale.write_bytes(big_locale)
         locale_gz.write_bytes(packed(big_locale))

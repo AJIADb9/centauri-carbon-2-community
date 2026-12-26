@@ -142,7 +142,7 @@ void mqtt_close(mqtt_client *client);
 int mqtt_process(mqtt_client *client);
 void mqtt_tick(mqtt_client *client);
 int mqtt_request_canvas(mqtt_client *client);
-int mqtt_sync_canvas(mqtt_client *client);
+int mqtt_sync_canvas(mqtt_client *client,int dump_recovery);
 size_t mqtt_discovery_diagnostic(const mqtt_client *client, char *out, size_t capacity);
 int mqtt_set_auto_refill(mqtt_client *client, int enabled);
 int mqtt_set_light(mqtt_client *client, int enabled);

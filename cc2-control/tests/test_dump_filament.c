@@ -997,6 +997,35 @@ static void dump_recovery_job_snapshot_gap(int rejected) {
     mqtt_close(&machine);
 }
 
+static void dump_recovery_sync_during_print(void) {
+    int pair[2];
+    motion_status_fixture(pair);
+    const char *own="elegoo/test/control/api_response", *motion="X-CC2-Motion: 1\r\n";
+    publish_test_status(pair[1],own,motion_idle_snapshot);
+    dump_recovery_required=1;
+    assert(!dump_recovery_job_active(&machine,&console));
+    /* A print starts just before Sync. The next poll is already due. */
+    machine.automatic_snapshot_attempts=9;
+    machine.motion_snapshot_at-=10;
+    machine.last_snapshot_request=machine.motion_snapshot_at;
+    request_action("/api/canvas/refresh","","202 Accepted");
+    request_control_http("GET","/api/printer",motion,"","200 OK");
+    assert(machine.snapshot_request_attempts==1);
+    expect_snapshot_request(pair[1]);
+    /* Rearming discovery would let a tick take the next poll after reconnect. */
+    assert(machine.automatic_snapshot_attempts==9);
+    /* A second Sync must not bypass the throttle while the reply is pending. */
+    request_action("/api/canvas/refresh","","202 Accepted");
+    request_control_http("GET","/api/printer",motion,"","200 OK");
+    assert(machine.snapshot_request_attempts==1);
+    publish_test_status(pair[1],own,
+        "{\"method\":1002,\"result\":{\"machine_status\":{\"status\":2},\"print_status\":{\"state\":\"printing\"}}}");
+    assert(dump_recovery_job_active(&machine,&console)==DUMP_JOB_ACTIVE);
+    dump_recovery_required=0;
+    close(pair[1]);
+    mqtt_close(&machine);
+}
+
 static void dump_recovery_disconnected(void) {
     int pair[2];
     motion_status_fixture(pair);
@@ -1236,6 +1265,10 @@ int main(int argc, char **argv) {
         mqtt_motion_poll_budget();
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "dump-recovery-sync-during-print")) {
+        dump_recovery_sync_during_print();
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "dump-recovery-disconnected")) {
         dump_recovery_disconnected();
         return 0;
@@ -1363,6 +1396,7 @@ int main(int argc, char **argv) {
     mqtt_machine_status_envelopes();
     mqtt_token_budget();
     mqtt_motion_poll_budget();
+    dump_recovery_sync_during_print();
     dump_recovery_disconnected();
     mqtt_motion_first_press();
     mqtt_motion_snapshot_refresh();

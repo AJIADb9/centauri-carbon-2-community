@@ -217,13 +217,19 @@ int mqtt_request_canvas(mqtt_client *c) {
 
 /* Bound each automatic discovery phase independently. Transport reconnects must
  * not restart an exhausted budget. Explicit Sync is the recovery action. */
-int mqtt_sync_canvas(mqtt_client *c) {
+int mqtt_sync_canvas(mqtt_client *c,int dump_recovery) {
     if(!c||c->fd<0||!c->connected||!c->serial[0])return -1;
     c->automatic_registration_attempts=0;
-    c->automatic_snapshot_attempts=0;c->last_snapshot_request=0;
     c->unanswered_motion_polls=0;
     c->automatic_canvas_attempts=0;
-    c->discovery_ready_at=time(NULL)+DISCOVERY_SETTLE_SECONDS;
+    /* During dump recovery only rearm snapshot discovery for a cached job.
+     * Otherwise a tick can preempt the next page poll and delay the veto. */
+    if(!dump_recovery||c->job_status_active||c->job_state_active)
+        c->automatic_snapshot_attempts=0;
+    if(!dump_recovery){
+        c->last_snapshot_request=0;
+        c->discovery_ready_at=time(NULL)+DISCOVERY_SETTLE_SECONDS;
+    }
     return c->registered ? mqtt_request_canvas(c) : 0;
 }
 

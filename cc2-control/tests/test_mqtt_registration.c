@@ -60,7 +60,7 @@ int main(void){
  publish("elegoo/SN/test/api_response","{\"type\":\"PONG\"}");
  assert(!c.app_ping_pending_since);
  /* An explicit Sync rearms discovery, with the ordinary settling delay. */
- assert(!mqtt_sync_canvas(&c));drain();
+ assert(!mqtt_sync_canvas(&c,0));drain();
  clock_now+=14;mqtt_tick(&c);drain();assert(!c.automatic_snapshot_attempts);
  clock_now++;mqtt_tick(&c);drain();assert(c.automatic_snapshot_attempts==1&&c.snapshot_request_attempts==snapshot_requests+1);
  mqtt_close(&c);close(peer);assert(!c.app_ping_pending_since);

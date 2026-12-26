@@ -101,7 +101,7 @@ int main(int argc,char **argv){
     reset();registered();canvas();tick(15);
     for(int i=0;i<30;i++)tick(60);
     assert(wire_snapshot==9&&c.automatic_snapshot_attempts==9&&!wire_registration&&!wire_canvas);
-    assert(!mqtt_sync_canvas(&c));drain();assert(wire_canvas==1);
+    assert(!mqtt_sync_canvas(&c,0));drain();assert(wire_canvas==1);
     tick(14);assert(wire_snapshot==9);tick(1);assert(wire_snapshot==10&&wire_canvas==1);
     /* 6: reconnect drops stale snapshot but preserves the automatic budget. */
     reset();registered();canvas();tick(15);snapshot();

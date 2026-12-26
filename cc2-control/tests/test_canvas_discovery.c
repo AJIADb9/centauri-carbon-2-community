@@ -35,7 +35,7 @@ int main(void){
  /* Exhaustion must survive another transport reset. */
  mqtt_close(&c);close(peer);attach();c.registered=1;clock_now+=60;
  mqtt_tick(&c);drain();assert(c.automatic_canvas_attempts==9&&!c.canvas_request_attempts);
- assert(!mqtt_sync_canvas(&c));drain();assert(c.canvas_request_attempts==1&&!c.automatic_canvas_attempts);
+ assert(!mqtt_sync_canvas(&c,0));drain();assert(c.canvas_request_attempts==1&&!c.automatic_canvas_attempts);
  mqtt_tick(&c);drain();assert(!c.automatic_canvas_attempts);
  clock_now+=15;mqtt_tick(&c);drain();assert(c.automatic_canvas_attempts==1);
  /* A passive Canvas snapshot ends Canvas discovery; general snapshot has its own budget. */
@@ -54,7 +54,7 @@ int main(void){
  clock_now++;mqtt_tick(&c);drain();assert(c.canvas_request_attempts==requests+1&&!c.canvas_material_read_at);
  /* Sync can rearm an exhausted registration without an application session. */
  c.registered=0;c.canvas_discovery_complete=0;c.automatic_registration_attempts=9;
- assert(!mqtt_sync_canvas(&c));clock_now+=15;mqtt_tick(&c);drain();assert(c.automatic_registration_attempts==1);
+ assert(!mqtt_sync_canvas(&c,0));clock_now+=15;mqtt_tick(&c);drain();assert(c.automatic_registration_attempts==1);
  /* Another client's Canvas reply completes discovery during the settle delay of an
   * unregistered session: registration still follows, Canvas requests do not. */
  mqtt_close(&c);close(peer);mqtt_init(&c);strcpy(c.serial,"TEST");attach();
@@ -70,6 +70,6 @@ int main(void){
  clock_now+=60;mqtt_tick(&c);drain();
  assert(c.automatic_registration_attempts==2&&c.automatic_snapshot_attempts==1&&!c.automatic_canvas_attempts);
  mqtt_discovery_diagnostic(&c,status,sizeof(status));assert(strstr(status,"Canvas discovery: complete"));
- mqtt_close(&c);close(peer);assert(mqtt_sync_canvas(&c)==-1);
+ mqtt_close(&c);close(peer);assert(mqtt_sync_canvas(&c,0)==-1);
  return 0;
 }

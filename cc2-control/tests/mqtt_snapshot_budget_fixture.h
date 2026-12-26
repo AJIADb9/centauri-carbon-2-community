@@ -110,7 +110,7 @@ int main(int argc,char **argv) {
     /* A late reply does not rearm the exhausted budget after reconnect. */
     reconnect();advance(120,1);assert(!c.snapshot_len&&wire_snapshot==9);
     /* Explicit Sync rearms once, honors settling, and stops on a reply. */
-    assert(!mqtt_sync_canvas(&c));drain();canvas();
+    assert(!mqtt_sync_canvas(&c,0));drain();canvas();
     advance(14,1);assert(wire_snapshot==9);
     advance(1,1);assert(wire_snapshot==10);
     snapshot();advance(120,1);assert(wire_snapshot==10);
@@ -120,7 +120,7 @@ int main(int argc,char **argv) {
     /* Repeated automatic registration losses still cap at nine since Sync. */
     advance(2400,0);assert(wire_snapshot==18&&c.automatic_snapshot_attempts==9);
     /* Disconnected Sync is rejected without rearming. */
-    mqtt_close(&c);assert(mqtt_sync_canvas(&c)==-1&&c.automatic_snapshot_attempts==9);
+    mqtt_close(&c);assert(mqtt_sync_canvas(&c,0)==-1&&c.automatic_snapshot_attempts==9);
     close(peer);peer=-1;
     puts("PASS snapshot budget: timeout cycles, exhausted/partial reconnect, late replies, manual Sync and disconnected refusal");
     return 0;

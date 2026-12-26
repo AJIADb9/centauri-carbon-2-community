@@ -4377,7 +4377,7 @@ static void orca_lane_data_response(int fd, const mqtt_client *mqtt) {
 }
 
 static void canvas_refresh_response(int fd, mqtt_client *mqtt) {
-    if(mqtt_sync_canvas(mqtt)!=0) {
+    if(mqtt_sync_canvas(mqtt,dump_recovery_required)!=0) {
         const char *body="{\"accepted\":false,\"error\":\"MQTT API client is not ready\"}\n";
         respond(fd,503,"Service Unavailable","application/json; charset=utf-8",body,strlen(body));return;
     }

@@ -721,28 +721,83 @@ static void wait_for_test_console(void) {
     assert(!"test console still running");
 }
 
+static void mqtt_motion_poll_reconnects(void) {
+    const char *own="elegoo/test/control/api_response", *motion="X-CC2-Motion: 1\r\n";
+    int pair[2];
+    motion_status_fixture(pair);
+    /* Even answered requests spend the discovery budget across sessions. */
+    for(int session=1;session<=10;session++){
+        close(pair[1]);
+        mqtt_close(&machine);
+        assert(!socketpair(AF_UNIX,SOCK_STREAM|SOCK_NONBLOCK,0,pair));
+        machine.fd=pair[0];
+        machine.connected=1;
+        machine.last_ping=time(NULL);
+        publish_test_status(pair[1],"elegoo/test/control/register_response",
+                            "{\"client_id\":\"control\",\"error\":\"ok\"}");
+        assert(machine.registered && !machine.snapshot_len);
+        machine.last_snapshot_request=time(NULL)-61;
+        if(session==10)dump_recovery_required=1;
+        mqtt_tick(&machine);
+        assert(machine.snapshot_request_attempts==(session<=9));
+        request_control_http("GET","/api/printer",motion,"","200 OK");
+        assert(machine.snapshot_request_attempts==1);
+        expect_snapshot_request(pair[1]);
+        publish_test_status(pair[1],own,session<=9?motion_idle_snapshot:
+            "{\"method\":1002,\"result\":{\"machine_status\":{\"status\":2},\"print_status\":{\"state\":\"printing\"}}}");
+        assert(machine.snapshot_len && !machine.unanswered_motion_polls);
+    }
+    /* The page poll must pick up a print that started during the gap. */
+    assert(dump_recovery_job_active(&machine,&console)==DUMP_JOB_ACTIVE);
+    dump_recovery_required=0;
+    close(pair[1]);
+    mqtt_close(&machine);
+}
+
+static void exhaust_motion_polls(int peer) {
+    const char *motion="X-CC2-Motion: 1\r\n";
+    unsigned int start=machine.snapshot_request_attempts;
+    for(unsigned int i=0;i<9;i++){
+        if(i>=6){
+            machine.last_snapshot_request=time(NULL)-11;
+            request_control_http("GET","/api/printer",motion,"","200 OK");
+            assert(machine.snapshot_request_attempts==start+i);
+        }
+        machine.last_snapshot_request=time(NULL)-(i<6?11:61);
+        request_control_http("GET","/api/printer",motion,"","200 OK");
+        assert(machine.snapshot_request_attempts==start+i+1);
+        expect_snapshot_request(peer);
+    }
+    machine.last_snapshot_request=time(NULL)-61;
+    request_control_http("GET","/api/printer",motion,"","200 OK");
+    assert(machine.snapshot_request_attempts==start+9 && machine.automatic_snapshot_attempts==9);
+}
+
 static void mqtt_motion_poll_budget(void) {
+    mqtt_motion_poll_reconnects();
     int pair[2];
     motion_status_fixture(pair);
     machine.snapshot_len=0;
-    machine.automatic_snapshot_attempts=9;
+    machine.motion_snapshot_at=0;
     const char *motion="X-CC2-Motion: 1\r\n";
     request_control_http("GET","/api/printer",motion,"","200 OK");
     assert(!machine.snapshot_request_attempts);
-    /* A user action can still request a snapshot after discovery stops. */
+    machine.automatic_snapshot_attempts=9;
+    /* A silent printer gets at most nine more polls, even with no snapshot. */
+    exhaust_motion_polls(pair[1]);
+    /* A user action can still request a snapshot after both limits. */
     assert(request_control_http("POST","/api/control","","home:ALL","motion_refreshing"));
     expect_snapshot_request(pair[1]);
     publish_test_status(pair[1],"elegoo/test/control/api_response",motion_idle_snapshot);
+    assert(machine.snapshot_len && !machine.unanswered_motion_polls);
+    /* Renewals have the same limit. A late answer reopens polling. */
     machine.motion_snapshot_at-=16;
-    for(int i=0;i<12;i++){
-        machine.last_snapshot_request=time(NULL)-61;
-        request_control_http("GET","/api/printer",motion,"","200 OK");
-    }
-    assert(machine.snapshot_request_attempts==10 && machine.automatic_snapshot_attempts==9);
+    exhaust_motion_polls(pair[1]);
     publish_test_status(pair[1],"elegoo/test/control/api_response",motion_idle_snapshot);
     machine.motion_snapshot_at-=11;
+    machine.last_snapshot_request=machine.motion_snapshot_at;
     request_control_http("GET","/api/printer",motion,"","200 OK");
-    assert(machine.snapshot_request_attempts==11 && machine.automatic_snapshot_attempts==9);
+    assert(machine.snapshot_request_attempts==20 && machine.automatic_snapshot_attempts==9);
     close(pair[1]);
     mqtt_close(&machine);
 }
@@ -758,7 +813,13 @@ static void mqtt_motion_first_press(void) {
     assert(mqtt_motion_fresh(&machine));
     request_control_http("GET","/api/printer","X-CC2-Motion: 1\r\n","","200 OK");
     expect_snapshot_request(pair[1]);
+    /* A rejected status invalidates motion, but the poll reply can still arrive. */
+    long long deadline=machine.snapshot_wait_until_ms;
+    publish_test_status(pair[1],"elegoo/test/api_status","{\"machine_status\":");
+    assert(!mqtt_motion_fresh(&machine));
+    assert(deadline && machine.snapshot_wait_until_ms==deadline);
     publish_test_status(pair[1],own,motion_idle_snapshot);
+    assert(!machine.snapshot_wait_until_ms);
     send_test_status(pair[1],"elegoo/test/api_status",
         "{\"method\":6000,\"result\":{\"extruder\":{\"temperature\":190}}}");
     action("home:ALL","202 Accepted");

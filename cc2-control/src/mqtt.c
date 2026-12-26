@@ -116,7 +116,6 @@ int mqtt_load_config(mqtt_client *c, const char *path) {
 
 static void invalidate_motion(mqtt_client *c) {
     c->motion_snapshot_at = 0;
-    c->snapshot_wait_until_ms = 0;
     c->motion_status_at = c->motion_temperature_at = c->motion_target_at = 0;
     memset(c->motion_position_at,0,sizeof(c->motion_position_at));
     c->job_telemetry_at=0;
@@ -139,6 +138,7 @@ void mqtt_close(mqtt_client *c) {
     c->last_app_ping=0;
     c->app_ping_pending_since=0;
     /* Replies to requests sent on this session can no longer arrive. */
+    c->snapshot_wait_until_ms=0;
     free(c->large); c->large=NULL; c->large_len=0; c->large_need=0;
     c->canvas_refresh_due=0; c->history_refresh_due=0; c->auto_refill_probed=0;
     /* A setting reported on the previous session is no longer current. Keep
@@ -174,7 +174,7 @@ static int send_snapshot_request(mqtt_client *c) {
     snprintf(topic,sizeof(topic),"elegoo/%s/%s/api_request",c->serial,c->client_id);
     snprintf(payload,sizeof(payload),"{\"method\":1002,\"id\":1002}");
     if(mqtt_publish(c,topic,payload)<0)return -1;
-    /* All motion presses waiting for this request share one second. */
+    /* A motion press can wait only until one second after this send. */
     struct timespec sent;
     clock_gettime(CLOCK_MONOTONIC,&sent);
     c->snapshot_wait_until_ms=(long long)sent.tv_sec*1000+sent.tv_nsec/1000000+1000;
@@ -192,9 +192,10 @@ int mqtt_refresh_motion_snapshot(mqtt_client *c,int automatic) {
     time_t now=time(NULL);
     if(now<c->discovery_ready_at)return 0;
     if(automatic){
-        /* mqtt_tick owns initial discovery. Bound unanswered renewals separately
-         * so healthy pages never spend the discovery budget. */
-        if(!c->snapshot_len||!discovery_due(c->unanswered_motion_polls,c->last_snapshot_request,now))return 0;
+        /* Let mqtt_tick discover the snapshot while it has attempts left.
+         * Even healthy reconnects can exhaust them, so allow bounded polls then. */
+        if((!c->snapshot_len&&c->automatic_snapshot_attempts<DISCOVERY_LIMIT)||
+           !discovery_due(c->unanswered_motion_polls,c->last_snapshot_request,now))return 0;
         c->unanswered_motion_polls++;
     }else if(c->last_snapshot_request&&now-c->last_snapshot_request<10){
         return 1;
@@ -232,6 +233,7 @@ int mqtt_sync_canvas(mqtt_client *c) {
 static void recover_registration(mqtt_client *c) {
     if(!c->connected || !c->registered)return;
     invalidate_motion(c);
+    c->snapshot_wait_until_ms=0;
     c->registered=0;c->register_sent=0;
     c->last_registration_request=0;
     /* Snapshot budget survives automatic registration recovery. */

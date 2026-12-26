@@ -38,7 +38,8 @@ typedef struct {
     int connected;
     int registered;
     int register_sent;
-    int snapshot_sent;
+    unsigned int unanswered_motion_polls;
+    long long snapshot_wait_until_ms;
     time_t last_registration_request;
     time_t last_snapshot_request;
     unsigned int registration_attempts;
@@ -177,7 +178,7 @@ static inline int mqtt_effective_status(const mqtt_client *m) {
 static inline int mqtt_recent(time_t received, time_t now) {
     return received > 0 && now >= received && now - received <= 15;
 }
-int mqtt_refresh_motion_snapshot(mqtt_client *m);
+int mqtt_refresh_motion_snapshot(mqtt_client *m,int automatic);
 static inline int mqtt_motion_fresh(const mqtt_client *m) {
     time_t now=time(NULL);
     return m->connected && m->registered && m->snapshot_len && !m->input_len &&

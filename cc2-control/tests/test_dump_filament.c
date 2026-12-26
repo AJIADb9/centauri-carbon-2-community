@@ -721,12 +721,14 @@ static void wait_for_test_console(void) {
     assert(!"test console still running");
 }
 
+static void exhaust_motion_polls(int peer);
+
 static void mqtt_motion_poll_reconnects(void) {
     const char *own="elegoo/test/control/api_response", *motion="X-CC2-Motion: 1\r\n";
     int pair[2];
     motion_status_fixture(pair);
     /* Even answered requests spend the discovery budget across sessions. */
-    for(int session=1;session<=10;session++){
+    for(int session=1;session<=11;session++){
         close(pair[1]);
         mqtt_close(&machine);
         assert(!socketpair(AF_UNIX,SOCK_STREAM|SOCK_NONBLOCK,0,pair));
@@ -737,15 +739,21 @@ static void mqtt_motion_poll_reconnects(void) {
                             "{\"client_id\":\"control\",\"error\":\"ok\"}");
         assert(machine.registered && !machine.snapshot_len);
         machine.last_snapshot_request=time(NULL)-61;
-        if(session==10)dump_recovery_required=1;
         mqtt_tick(&machine);
         assert(machine.snapshot_request_attempts==(session<=9));
+        if(session==11)assert(machine.unanswered_motion_polls==9);
         request_control_http("GET","/api/printer",motion,"","200 OK");
         assert(machine.snapshot_request_attempts==1);
         expect_snapshot_request(pair[1]);
-        publish_test_status(pair[1],own,session<=9?motion_idle_snapshot:
+        publish_test_status(pair[1],own,session<=10?motion_idle_snapshot:
             "{\"method\":1002,\"result\":{\"machine_status\":{\"status\":2},\"print_status\":{\"state\":\"printing\"}}}");
         assert(machine.snapshot_len && !machine.unanswered_motion_polls);
+        if(session==10){
+            /* Recovery still needs a fresh job check after both limits. */
+            machine.motion_snapshot_at-=16;
+            exhaust_motion_polls(pair[1]);
+            dump_recovery_required=1;
+        }
     }
     /* The page poll must pick up a print that started during the gap. */
     assert(dump_recovery_job_active(&machine,&console)==DUMP_JOB_ACTIVE);

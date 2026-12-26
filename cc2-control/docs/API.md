@@ -2030,6 +2030,7 @@ attempts. These count across reconnects, even when answered. Once a snapshot
 exists or discovery has used all nine attempts, all tabs share a limit of nine
 consecutive unanswered page refreshes. The first six require at least 10 seconds
 since the last snapshot request. The last three require at least 60 seconds.
+During dump recovery, page polls bypass both limits but retain the 10-second throttle so Control can detect a print that started while disconnected.
 
 A valid method 1002 reply for Control's own session resets the page limit.
 A successful Sync (`POST /api/canvas/refresh`) resets both limits and restarts discovery.

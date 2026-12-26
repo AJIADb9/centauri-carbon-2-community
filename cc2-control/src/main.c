@@ -7103,7 +7103,7 @@ static int dispatch_client(int fd,char *request,size_t used,const char *web_root
         char motion[8];
         if(http_header(request,"X-CC2-Motion",motion,sizeof(motion))==1&&!strcmp(motion,"1")&&
            (!mqtt_motion_fresh(mqtt)||time(NULL)-mqtt->motion_snapshot_at>=10))
-            mqtt_refresh_motion_snapshot(mqtt,1);
+            mqtt_refresh_motion_snapshot(mqtt,!dump_recovery_required);
         char head_sensor[8];
         int read_head_sensor = http_header(request, "X-CC2-Head-Sensor", head_sensor, sizeof(head_sensor)) == 1 &&
             !strcmp(head_sensor, "1");

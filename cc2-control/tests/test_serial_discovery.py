@@ -18,8 +18,8 @@ int main(int argc,char **argv){
  c.connected=1; c.fd=pair[0];
  if(argc>2&&!strcmp(argv[2],"factory")){int rc=discover_serial_factory(&c);printf("%d %s\\n",rc,c.serial);return 0;}
  if(argc>2)strcpy(c.serial,"EXISTING");
- mqtt_tick(&c); unsigned int attempts=c.serial_discovery_attempts;
- mqtt_tick(&c);
+ mqtt_tick(&c,0); unsigned int attempts=c.serial_discovery_attempts;
+ mqtt_tick(&c,0);
  printf("%s %u %u\\n",c.serial,attempts,c.serial_discovery_attempts);
  close(c.fd); close(pair[1]); return 0;
 }''')

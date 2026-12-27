@@ -7103,7 +7103,7 @@ static int dispatch_client(int fd,char *request,size_t used,const char *web_root
         char motion[8];
         if(http_header(request,"X-CC2-Motion",motion,sizeof(motion))==1&&!strcmp(motion,"1")&&
            (!mqtt_motion_fresh(mqtt)||time(NULL)-mqtt->motion_snapshot_at>=10))
-            mqtt_refresh_motion_snapshot(mqtt,!dump_recovery_required);
+            mqtt_refresh_motion_snapshot(mqtt,SNAPSHOT_PAGE,dump_recovery_required);
         char head_sensor[8];
         int read_head_sensor = http_header(request, "X-CC2-Head-Sensor", head_sensor, sizeof(head_sensor)) == 1 &&
             !strcmp(head_sensor, "1");
@@ -7376,7 +7376,7 @@ static int dispatch_client(int fd,char *request,size_t used,const char *web_root
             }
             int fresh=mqtt_motion_fresh(mqtt),backlogged=telemetry_backlogged(mqtt);
             if(!fresh||backlogged){
-                int refreshing=!fresh&&mqtt_refresh_motion_snapshot(mqtt,0);
+                int refreshing=!fresh&&mqtt_refresh_motion_snapshot(mqtt,SNAPSHOT_ACTION,0);
                 if((refreshing||backlogged)&&motion_deadline&&!*motion_deadline){
                     long long now=monotonic_ms();
                     if(backlogged||mqtt->snapshot_wait_until_ms>now){
@@ -7591,7 +7591,7 @@ int main(int argc, char **argv) {
     http_pending *motion_wait=NULL;
     while (running) {
         bk_tick();
-        mqtt_tick(&mqtt);
+        mqtt_tick(&mqtt,dump_recovery_required);
         object_query_path = uds_path;
         uds_tick(&telemetry,uds_path);
         uds_motion_light(&telemetry,&mqtt);

@@ -66,7 +66,7 @@ static void drain(void){
 }
 static void tick(unsigned seconds){
     clock_now+=seconds;c.last_ping=clock_now;c.last_app_ping=clock_now;
-    c.app_ping_pending_since=0;mqtt_tick(&c);drain();
+    c.app_ping_pending_since=0;mqtt_tick(&c,0);drain();
 }
 static void early_canvas(int original){
     reset();canvas();tick(15);

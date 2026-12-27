@@ -91,24 +91,24 @@ int main(void){
     c.canvas_refresh_due=0; /* the 2004 read-back above is checked by the tick test below */
     c.timelapse_requested=time(NULL);
     say(own,"{\"id\":1051,\"method\":1051,\"result\":{\"error_code\":0,\"url\":\"video/Part 1.mp4\"}}");
-    mqtt_tick(&c);assert(c.timelapse_requested&&!c.timelapse_rendering&&!c.history_refresh_due&&!c.history_requested);
+    mqtt_tick(&c,0);assert(c.timelapse_requested&&!c.timelapse_rendering&&!c.history_refresh_due&&!c.history_requested);
     /* A passive Canvas reply does not complete general discovery. Consume and
      * acknowledge its initial snapshot before inspecting history follow-ups. */
     sent(listed,sizeof(listed));assert(!strcmp(listed,"{\"method\":1002,\"id\":1002}"));
     say(own,"{\"id\":1002,\"method\":1002,\"result\":{\"machine_status\":{\"status\":1}}}");
     assert(c.snapshot_len&&c.automatic_snapshot_attempts==1);
     say("elegoo/SN/api_status","{\"machine_status\":{\"status\":12,\"sub_status\":3020}}");
-    mqtt_tick(&c);assert(c.timelapse_rendering&&c.timelapse_requested&&!c.history_requested);
+    mqtt_tick(&c,0);assert(c.timelapse_rendering&&c.timelapse_requested&&!c.history_requested);
     say("elegoo/SN/api_status","{\"machine_status\":{\"status\":1,\"sub_status\":0}}");
-    mqtt_tick(&c);assert(!c.timelapse_requested&&!c.timelapse_rendering&&c.history_requested);
+    mqtt_tick(&c,0);assert(!c.timelapse_requested&&!c.timelapse_rendering&&c.history_requested);
     sent(listed,sizeof(listed));assert(!strcmp(listed,"{\"method\":1036,\"id\":1036}"));
     /* Never seen rendering within 30 s: list anyway. A refusal ends the wait at once. */
     c.history_requested=0;c.timelapse_requested=time(NULL)-31;
-    mqtt_tick(&c);assert(!c.timelapse_requested);sent(listed,sizeof(listed));assert(!strcmp(listed,"{\"method\":1036,\"id\":1036}"));
+    mqtt_tick(&c,0);assert(!c.timelapse_requested);sent(listed,sizeof(listed));assert(!strcmp(listed,"{\"method\":1036,\"id\":1036}"));
     c.history_requested=0;c.timelapse_requested=time(NULL);
     say(own,"{\"id\":1051,\"method\":1051,\"result\":{\"error_code\":1012}}");
     assert(!c.timelapse_requested&&c.reply_error_method==1051&&c.reply_error_code==1012);
-    mqtt_tick(&c);assert(recv(peer,listed,sizeof(listed),MSG_DONTWAIT)<0);
+    mqtt_tick(&c,0);assert(recv(peer,listed,sizeof(listed),MSG_DONTWAIT)<0);
     free(large);
     /* Requests are published as JSON-RPC on our api_request topic. */
     char payload[1024];
@@ -124,7 +124,7 @@ int main(void){
     assert(mqtt_generate_timelapse(&c,"bad\nname")&&mqtt_generate_timelapse(&c,""));
     /* Follow-ups requested by replies are sent by the tick, once. */
     c.history_requested=0;c.canvas_refresh_due=1;c.history_refresh_due=1;c.last_app_ping=time(NULL);c.last_ping=time(NULL);
-    c.canvas_discovery_complete=1;mqtt_tick(&c);
+    c.canvas_discovery_complete=1;mqtt_tick(&c,0);
     sent(payload,sizeof(payload));assert(!strcmp(payload,"{\"method\":2005,\"id\":2005}"));
     sent(payload,sizeof(payload));assert(!strcmp(payload,"{\"method\":1036,\"id\":1036}"));
     assert(!c.canvas_refresh_due&&!c.history_refresh_due);
@@ -133,8 +133,8 @@ int main(void){
     c.history_requested=0;assert(mqtt_request_history(&c));c.registered=1;
     /* Discovery from a status delta leaves auto refill unknown: one Canvas request per session asks. */
     c.have_auto_refill=0;c.auto_refill_probed=0;c.canvas_discovery_complete=1;
-    mqtt_tick(&c);sent(payload,sizeof(payload));assert(!strcmp(payload,"{\"method\":2005,\"id\":2005}")&&c.auto_refill_probed);
-    mqtt_tick(&c);assert(recv(peer,payload,sizeof(payload),MSG_DONTWAIT)<0);
+    mqtt_tick(&c,0);sent(payload,sizeof(payload));assert(!strcmp(payload,"{\"method\":2005,\"id\":2005}")&&c.auto_refill_probed);
+    mqtt_tick(&c,0);assert(recv(peer,payload,sizeof(payload),MSG_DONTWAIT)<0);
     /* A known setting becomes unknown on reconnect: a Canvas delta must not
      * suppress the new session's readback or leave the UI with stale state. */
     c.have_auto_refill=1;c.auto_refill=1;
@@ -145,9 +145,9 @@ int main(void){
     c.discovery_ready_at=time(NULL)+DISCOVERY_SETTLE_SECONDS;
     say("elegoo/SN/api_status","{\"method\":6000,\"result\":{\"canvas_info\":{\"canvas_list\":[]}}}");
     assert(c.canvas_discovery_complete&&!c.have_auto_refill);
-    mqtt_tick(&c);sent(payload,sizeof(payload));
+    mqtt_tick(&c,0);sent(payload,sizeof(payload));
     assert(!strcmp(payload,"{\"method\":2005,\"id\":2005}")&&c.auto_refill_probed);
-    mqtt_tick(&c);assert(recv(peer,payload,sizeof(payload),MSG_DONTWAIT)<0);
+    mqtt_tick(&c,0);assert(recv(peer,payload,sizeof(payload),MSG_DONTWAIT)<0);
     say("elegoo/SN/api_status","{\"method\":6000,\"result\":{\"canvas_info\":{\"auto_refill\":false,\"canvas_list\":[]}}}");
     assert(c.have_auto_refill&&!c.auto_refill);
     /* A partial own reply is released when the session closes. */

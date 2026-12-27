@@ -670,7 +670,7 @@ static void mqtt_foreign_reconnect(void) {
     publish_test_status(pair[1], "elegoo/test/control/register_response",
         "{\"client_id\":\"control\",\"error\":\"ok\"}");
     assert(machine.registered && !machine.snapshot_len);
-    mqtt_tick(&machine);
+    mqtt_tick(&machine,dump_recovery_required);
     char request[2048];
     int n = recv(pair[1], request, sizeof(request), MSG_DONTWAIT);
     assert(n > 0 && memmem(request, (size_t)n, "\"method\":1002", strlen("\"method\":1002")));
@@ -738,8 +738,9 @@ static void mqtt_motion_poll_reconnects(void) {
         publish_test_status(pair[1],"elegoo/test/control/register_response",
                             "{\"client_id\":\"control\",\"error\":\"ok\"}");
         assert(machine.registered && !machine.snapshot_len);
-        machine.last_snapshot_request=time(NULL)-61;
-        mqtt_tick(&machine);
+        /* Session 11 is between slow discovery retries. Only the page is due. */
+        machine.last_snapshot_request=time(NULL)-(session==11?11:61);
+        mqtt_tick(&machine,dump_recovery_required);
         assert(machine.snapshot_request_attempts==(session<=9));
         if(session==11)assert(machine.unanswered_motion_polls==9);
         request_control_http("GET","/api/printer",motion,"","200 OK");
@@ -1053,7 +1054,7 @@ static void dump_recovery_disconnected(void) {
                         "{\"client_id\":\"control\",\"error\":\"ok\"}");
     assert(machine.registered);
     machine.discovery_ready_at=0;
-    mqtt_tick(&machine);
+    mqtt_tick(&machine,dump_recovery_required);
     expect_snapshot_request(pair[1]);
     publish_test_status(pair[1],own,motion_idle_snapshot);
     assert(!dump_recovery_job_active(&machine,&console));
@@ -1249,6 +1250,8 @@ static void stop_latch_new_job(void) {
     mqtt_close(&machine);
 }
 
+#include "dump_recovery_poll_fixture.h"
+
 int main(int argc, char **argv) {
     uds_init(&telemetry);
     machine.connected = machine.registered = machine.have_machine_status = 1;
@@ -1263,6 +1266,18 @@ int main(int argc, char **argv) {
     }
     if (argc > 1 && !strcmp(argv[1], "mqtt-motion-poll-budget")) {
         mqtt_motion_poll_budget();
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "dump-recovery-closed-pages")) {
+        dump_recovery_closed_pages(0);
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "dump-recovery-closed-pages-sync")) {
+        dump_recovery_closed_pages(1);
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "dump-recovery-poll-timelines")) {
+        dump_recovery_poll_timelines();
         return 0;
     }
     if (argc > 1 && !strcmp(argv[1], "dump-recovery-sync-during-print")) {
@@ -1396,6 +1411,9 @@ int main(int argc, char **argv) {
     mqtt_machine_status_envelopes();
     mqtt_token_budget();
     mqtt_motion_poll_budget();
+    dump_recovery_closed_pages(0);
+    dump_recovery_closed_pages(1);
+    dump_recovery_poll_timelines();
     dump_recovery_sync_during_print();
     dump_recovery_disconnected();
     mqtt_motion_first_press();

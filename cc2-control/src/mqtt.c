@@ -187,18 +187,29 @@ static int discovery_due(unsigned int attempts,time_t last,time_t now) {
     return attempts<DISCOVERY_LIMIT && (!last || now-last>=(attempts<6?10:60));
 }
 
-int mqtt_refresh_motion_snapshot(mqtt_client *c,int automatic) {
+int mqtt_refresh_motion_snapshot(mqtt_client *c,enum mqtt_snapshot_source source,int dump_recovery) {
     if(c->fd<0||!c->connected||!c->registered||!c->serial[0])return 0;
-    time_t now=time(NULL);
+    time_t now=time(NULL),last=c->last_snapshot_request;
     if(now<c->discovery_ready_at)return 0;
-    if(automatic){
-        /* Let mqtt_tick discover the snapshot while it has attempts left.
-         * Even healthy reconnects can exhaust them, so allow bounded polls then. */
+    if(last&&now-last<10)return source==SNAPSHOT_ACTION;
+
+    /* Only ordinary polling can spend the last chance to check the job.
+     * During recovery pages keep the shared throttle and missing snapshots
+     * keep the slow discovery interval even with every page closed. */
+    if(source==SNAPSHOT_DISCOVERY){
+        if(c->snapshot_len)return 0;
+        if(discovery_due(c->automatic_snapshot_attempts,last,now))
+            c->automatic_snapshot_attempts++;
+        else if(dump_recovery&&c->automatic_snapshot_attempts>=DISCOVERY_LIMIT&&(!last||now-last>=60))
+            c->job_poll_gap=1;
+        else return 0;
+    }else if(source==SNAPSHOT_PAGE&&!dump_recovery){
         if((!c->snapshot_len&&c->automatic_snapshot_attempts<DISCOVERY_LIMIT)||
-           !discovery_due(c->unanswered_motion_polls,c->last_snapshot_request,now))return 0;
+           !discovery_due(c->unanswered_motion_polls,last,now)){
+            c->job_poll_gap=1;
+            return 0;
+        }
         c->unanswered_motion_polls++;
-    }else if(c->last_snapshot_request&&now-c->last_snapshot_request<10){
-        return 1;
     }
     c->last_snapshot_request=now;
     return send_snapshot_request(c)==0;
@@ -219,16 +230,23 @@ int mqtt_request_canvas(mqtt_client *c) {
  * not restart an exhausted budget. Explicit Sync is the recovery action. */
 int mqtt_sync_canvas(mqtt_client *c,int dump_recovery) {
     if(!c||c->fd<0||!c->connected||!c->serial[0])return -1;
-    c->automatic_registration_attempts=0;
     c->unanswered_motion_polls=0;
     c->automatic_canvas_attempts=0;
-    /* During dump recovery only rearm snapshot discovery for a cached job.
-     * Otherwise a tick can preempt the next page poll and delay the veto. */
-    if(!dump_recovery||c->job_status_active||c->job_state_active)
-        c->automatic_snapshot_attempts=0;
     if(!dump_recovery){
+        c->automatic_registration_attempts=c->automatic_snapshot_attempts=0;
         c->last_snapshot_request=0;
         c->discovery_ready_at=time(NULL)+DISCOVERY_SETTLE_SECONDS;
+    }else{
+        /* Never move an in-progress job check. Extra retries can turn a
+         * cached job into an incomplete idle report (no print state). */
+        if(c->automatic_registration_attempts>=DISCOVERY_LIMIT){
+            c->automatic_registration_attempts=0;
+            c->job_poll_gap=1;
+        }
+        if((c->job_status_active||c->job_state_active)&&c->automatic_snapshot_attempts){
+            c->automatic_snapshot_attempts=0;
+            c->job_poll_gap=1;
+        }
     }
     return c->registered ? mqtt_request_canvas(c) : 0;
 }
@@ -930,6 +948,9 @@ static int update_state(mqtt_client *c,const char *json,size_t len,const ng_json
         capture_snapshot(c,json,len);
         c->unanswered_motion_polls=0;
         c->snapshot_wait_until_ms=0;
+        /* A paused job can also report machine status 1. After a gap
+         * require the own reply to include print state (empty means idle). */
+        if(status==1&&state&&!c->job_state_active)c->job_poll_gap=0;
         c->motion_snapshot_at=c->job_telemetry_at=now;
     }else if(envelope_method==6000&&c->job_telemetry_at){
         c->job_telemetry_at=now;
@@ -1161,7 +1182,7 @@ int mqtt_process(mqtt_client *c) {
     return 0;
 }
 
-void mqtt_tick(mqtt_client *c) {
+void mqtt_tick(mqtt_client *c,int dump_recovery) {
     time_t now=time(NULL);
     if(c->fd<0){if(now-c->last_connect_attempt>=5)mqtt_connect_local(c);return;}
     /* The broker can survive a LAN/WAN transition while the printer forgets
@@ -1177,8 +1198,7 @@ void mqtt_tick(mqtt_client *c) {
     }
     /* Keep registration, general snapshot and Canvas discovery independent.
      * A passive Canvas reply must not suppress the initial method-1002 request.
-     * Each phase retains its existing settle time, retry interval and budget;
-     * completed phases are quiet. Heartbeats and live telemetry are unchanged. */
+     * Completed phases are quiet. Heartbeats and live telemetry are unchanged. */
     if(now>=c->discovery_ready_at) {
         if(!c->registered && c->serial[0] &&
            discovery_due(c->automatic_registration_attempts,c->last_registration_request,now)) {
@@ -1186,12 +1206,7 @@ void mqtt_tick(mqtt_client *c) {
             (void)send_registration(c);
             c->last_registration_request=now;
         }
-        if(c->registered && !c->snapshot_len &&
-           discovery_due(c->automatic_snapshot_attempts,c->last_snapshot_request,now)) {
-            c->automatic_snapshot_attempts++;
-            (void)send_snapshot_request(c);
-            c->last_snapshot_request=now;
-        }
+        mqtt_refresh_motion_snapshot(c,SNAPSHOT_DISCOVERY,dump_recovery);
         if(c->registered && !c->canvas_discovery_complete &&
            discovery_due(c->automatic_canvas_attempts,c->last_canvas_request,now)) {
             c->automatic_canvas_attempts++;

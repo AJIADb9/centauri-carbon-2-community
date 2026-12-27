@@ -39,6 +39,7 @@ typedef struct {
     int registered;
     int register_sent;
     unsigned int unanswered_motion_polls;
+    int job_poll_gap; /* A missed check may have hidden a print or pause. */
     long long snapshot_wait_until_ms;
     time_t last_registration_request;
     time_t last_snapshot_request;
@@ -140,7 +141,7 @@ int mqtt_load_config(mqtt_client *client, const char *path);
 int mqtt_connect_local(mqtt_client *client);
 void mqtt_close(mqtt_client *client);
 int mqtt_process(mqtt_client *client);
-void mqtt_tick(mqtt_client *client);
+void mqtt_tick(mqtt_client *client,int dump_recovery);
 int mqtt_request_canvas(mqtt_client *client);
 int mqtt_sync_canvas(mqtt_client *client,int dump_recovery);
 size_t mqtt_discovery_diagnostic(const mqtt_client *client, char *out, size_t capacity);
@@ -178,7 +179,8 @@ static inline int mqtt_effective_status(const mqtt_client *m) {
 static inline int mqtt_recent(time_t received, time_t now) {
     return received > 0 && now >= received && now - received <= 15;
 }
-int mqtt_refresh_motion_snapshot(mqtt_client *m,int automatic);
+enum mqtt_snapshot_source { SNAPSHOT_DISCOVERY, SNAPSHOT_PAGE, SNAPSHOT_ACTION };
+int mqtt_refresh_motion_snapshot(mqtt_client *m,enum mqtt_snapshot_source source,int dump_recovery);
 static inline int mqtt_motion_fresh(const mqtt_client *m) {
     time_t now=time(NULL);
     return m->connected && m->registered && m->snapshot_len && !m->input_len &&

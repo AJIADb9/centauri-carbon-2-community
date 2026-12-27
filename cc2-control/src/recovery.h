@@ -45,12 +45,13 @@ static int dump_recovery_job_active(mqtt_client *mqtt, const console_state *cons
     time_t now=time(NULL);
     if(!mqtt)return 0;
     int live=mqtt_job_session_live(mqtt,now);
-    /* Missing or rejected telemetry cannot establish that a cached job ended. */
-    if(!live&&(mqtt->job_status_active||mqtt->job_state_active)){
-        mqtt_refresh_motion_snapshot(mqtt,0);
+    if(live&&(mqtt->job_status_active||mqtt_job_state_active(mqtt,now)))return DUMP_JOB_ACTIVE;
+    /* A skipped poll can hide a new job even when the cache says idle. */
+    if(mqtt->job_poll_gap||(!live&&(mqtt->job_status_active||mqtt->job_state_active))){
+        mqtt_refresh_motion_snapshot(mqtt,SNAPSHOT_ACTION,1);
         return DUMP_JOB_UNKNOWN;
     }
-    return mqtt->job_status_active||mqtt_job_state_active(mqtt,now);
+    return 0;
 }
 
 static int telemetry_socket_pending(int fd) {

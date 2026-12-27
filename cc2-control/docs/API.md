@@ -2025,21 +2025,22 @@ Queued telemetry has a separate allowance of up to one second to drain.
 
 Every UI page sends `X-CC2-Motion: 1` on its normal `GET /api/printer` poll.
 Control requests a refresh when the snapshot reaches 10 seconds old or motion
-freshness is lost. With no snapshot, MQTT discovery gets the first nine
-attempts. These count across reconnects, even when answered. Once a snapshot
-exists or discovery has used all nine attempts, all tabs share a limit of nine
-consecutive unanswered page refreshes. The first six require at least 10 seconds
-since the last snapshot request. The last three require at least 60 seconds.
-During dump recovery, page polls bypass both limits but retain the 10-second
-throttle so Control can detect a print that started while disconnected.
+freshness is lost. Outside dump recovery, MQTT discovery gets the first nine
+attempts when there is no snapshot. These count across reconnects, even when
+answered. Once a snapshot exists or discovery has used all nine attempts, all
+tabs share a limit of nine consecutive unanswered page refreshes. The first
+six require at least 10 seconds since the last snapshot request. The last
+three require at least 60 seconds. A valid method 1002 reply for Control's
+own session resets the page limit. Sync (`POST /api/canvas/refresh`) normally
+resets both limits. An explicit motion action can still request a refresh
+after both limits, subject to the 10-second throttle and normal motion checks.
 
-A valid method 1002 reply for Control's own session resets the page limit.
-Sync (`POST /api/canvas/refresh`) normally resets both limits. During dump
-recovery, Sync preserves the settle deadline and the 10-second throttle. It
-restarts snapshot discovery only for a cached print or pause, so it cannot
-postpone a check for a new print.
-An explicit motion action can still request a refresh after both limits,
-subject to the 10-second throttle and the usual motion checks.
+During dump recovery, page polls bypass both limits and keep the 10-second
+throttle. With no snapshot, automatic discovery continues every 60 seconds
+after the ninth attempt, even with all pages closed. Requests still require
+a settled, registered session. Sync preserves the settle deadline and last
+request time. It can restart exhausted registration and rearm snapshot
+discovery for a cached print or pause.
 
 ### Dump snapped filament
 
@@ -2048,6 +2049,11 @@ subject to the 10-second throttle and the usual motion checks.
 - The owner stops heartbeats on Cancel or page exit and posts dump_filament:cancel:<owner> to /api/control. An observer can still post dump_filament:cancel to stop the current run. A submitted step can finish. Heartbeat expiry covers a lost cancellation request.
 - If a step may have started and completion is uncertain, the backend tries a fresh M400 up to three times. Exhaustion returns running=false and reason=recovery, and keeps motion gated across CC2 Control restarts on the same printer boot. The recovery marker records the kernel boot ID. POST dump_filament:retry_completion to /api/control to try one fresh M400. Only confirmed completion or reboot releases the gate. Emergency stop stays available.
 - In dump-only recovery, a printing or paused job blocks `system:heaters_off` and the confirmed `POST /api/recovery/reboot` request with HTTP 409. If only cached MQTT data indicates an active job and live job telemetry is unavailable, both return HTTP 409 with `Job state unknown`. Control tries to refresh the snapshot and checks again before launching a delayed reboot.
+- A skipped page check, an extra discovery retry or a restart of job discovery
+  during recovery can leave the job uncertain. The same 409 applies until
+  Control receives an idle snapshot for its own session with machine status 1
+  and a `print_status.state` field. The idle empty string is valid. An omitted
+  field cannot rule out pause, which can also report machine status 1.
 - Dump recovery permits Sync (`POST /api/canvas/refresh`). It returns HTTP 503 while MQTT is disconnected. After reconnection, Sync can restart discovery. Sync alone does not clear the cached job. A valid idle snapshot from Control's own session can clear it. The emergency stop exemption still applies.
 - Reason codes are none, clear, limit, not_idle, cold, busy, sensor, rejected, cancelled, emergency and recovery. A rejected or unanswered movement is excluded from the reported total.
 

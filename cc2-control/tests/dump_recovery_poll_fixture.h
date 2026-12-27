@@ -1,0 +1,196 @@
+/* Included by test_dump_filament.c. Drive the HTTP handlers and MQTT client
+ * on the same clock without changing the monotonic deadlines under test. */
+static _Thread_local time_t poll_clock;
+time_t time(time_t *out) {
+    struct timespec ts;
+    if(!poll_clock)assert(!clock_gettime(CLOCK_REALTIME,&ts));
+    time_t now=poll_clock?poll_clock:ts.tv_sec;
+    if(out)*out=now;
+    return now;
+}
+
+enum { POLL_SECONDS=1200 };
+struct poll_event {
+    unsigned char job, silent, page, down, forgotten, bad, delta, press, sync;
+};
+
+/* Randomize independently of traffic so both clients see exactly the same
+ * printer. Seed 2683 reproduces two jobs across a long silence and reconnects. */
+static int poll_timeline(struct poll_event *events,unsigned seed) {
+    srandom(seed);
+    int recovery=random()%3?0:random()%500;
+    int kind=random()%4;
+    for(int t=random()%500;t<POLL_SECONDS;){
+        int job=1+random()%2, length=30+random()%400;
+        while(length--&&t<POLL_SECONDS)events[t++].job=job;
+        t+=50+random()%300;
+    }
+    for(int n=random()%3;n>0;n--){
+        int t=random()%POLL_SECONDS, length=random()%500;
+        while(length--&&t<POLL_SECONDS)events[t++].silent=1;
+    }
+    int always=random()%3;
+    for(int t=0;t<POLL_SECONDS;){
+        int length=20+random()%300, open=always||random()%2;
+        while(length--&&t<POLL_SECONDS)events[t++].page=open;
+    }
+    int drops=random()%2?random()%4:8+random()%8;
+    while(drops--){
+        int t=random()%POLL_SECONDS;
+        long draw=random();
+        int length=1+draw%(random()%2?3:60);
+        while(length--&&t<POLL_SECONDS)events[t++].down=1;
+    }
+    for(int n=random()%6;n>0;n--)events[random()%POLL_SECONDS].press=1;
+    for(int n=random()%4;n>0;n--)events[random()%POLL_SECONDS].bad=1;
+    if(random()%2)for(int n=random()%6;n>0;n--)events[random()%POLL_SECONDS].delta=1;
+    for(int n=random()%3?0:2;n>0;n--){
+        int t=random()%POLL_SECONDS, length=30+random()%200;
+        while(length--&&t<POLL_SECONDS)events[t++].forgotten=1;
+    }
+    if(kind==0)events[random()%POLL_SECONDS].sync=1;
+    if(kind==1)for(int i=0;i<20;i++)events[random()%POLL_SECONDS].sync=1;
+    if(kind==2){
+        int period=2+random()%20;
+        for(int t=random()%POLL_SECONDS,end=t+300;t<end&&t<POLL_SECONDS;t+=period)events[t].sync=1;
+    }
+    if(kind==3)for(int t=1;t<POLL_SECONDS;t++){
+        if((events[t].job&&!events[t-1].job)||(!events[t].down&&events[t-1].down)){
+            for(int i=0;i<3;i++){
+                int at=t+random()%30;
+                if(at<POLL_SECONDS)events[at].sync=1;
+            }
+        }
+    }
+    return recovery;
+}
+
+enum poll_mode { BASE_POLLS, RECOVERY_POLLS, RECOVERY_SYNC, HTTP_POLLS };
+static const char *const poll_reply[]={
+    "{\"method\":1002,\"result\":{\"machine_status\":{\"status\":1}}}",
+    "{\"method\":1002,\"result\":{\"machine_status\":{\"status\":2},\"print_status\":{\"state\":\"printing\"}}}",
+    "{\"method\":1002,\"result\":{\"machine_status\":{\"status\":1},\"print_status\":{\"state\":\"paused\"}}}"
+};
+
+static void run_poll_timeline(const struct poll_event *events,int seconds,int recovery,
+                              unsigned attempts,enum poll_mode mode,unsigned char *veto) {
+    int pair[2],registration=0,snapshot=0,ping=0;
+    const char *own="elegoo/test/control/api_response";
+    poll_clock=1800000000;
+    motion_status_fixture(pair);
+    machine.canvas_discovery_complete=1;
+    machine.last_ping=machine.last_app_ping=poll_clock;
+    machine.automatic_snapshot_attempts=attempts;
+    publish_test_status(pair[1],own,motion_idle_snapshot);
+    int synced=0;
+    for(int t=0;t<seconds;t++){
+        const struct poll_event *e=&events[t];
+        poll_clock++;
+        if(e->down&&machine.connected){
+            close(pair[1]);
+            mqtt_close(&machine);
+            registration=snapshot=ping=0;
+        }else if(!e->down&&!machine.connected){
+            assert(!socketpair(AF_UNIX,SOCK_STREAM|SOCK_NONBLOCK,0,pair));
+            machine.fd=pair[0];
+            machine.connected=1;
+            machine.discovery_ready_at=poll_clock+15;
+            machine.last_ping=poll_clock;
+        }
+        if(machine.connected){
+            if(registration&&!e->forgotten)
+                publish_test_status(pair[1],"elegoo/test/control/register_response",
+                                    "{\"client_id\":\"control\",\"error\":\"ok\"}");
+            if(snapshot&&!e->silent&&!e->forgotten)publish_test_status(pair[1],own,poll_reply[e->job]);
+            if(ping&&!e->forgotten)publish_test_status(pair[1],own,"{\"type\":\"PONG\"}");
+            if(e->bad)publish_test_status(pair[1],"elegoo/test/api_status","{\"machine_status\":");
+            if(e->delta)publish_test_status(pair[1],"elegoo/test/api_status",e->job?
+                "{\"method\":6000,\"result\":{\"machine_status\":{\"status\":2}}}":
+                "{\"method\":6000,\"result\":{\"machine_status\":{\"progress\":3}}}");
+        }
+        if(mode==HTTP_POLLS&&t==recovery)assert(machine.automatic_snapshot_attempts==9);
+        dump_recovery_required=t>=recovery;
+        /* b61ba2e9 used normal discovery, unbounded page refreshes and
+         * refused Sync. Its cache and job veto rules are unchanged. */
+        mqtt_tick(&machine,mode!=BASE_POLLS&&dump_recovery_required);
+        if(e->sync&&dump_recovery_required){
+            if(mode==HTTP_POLLS){
+                request_action("/api/canvas/refresh","","202 Accepted");
+                synced=1;
+            }
+            if(mode==RECOVERY_SYNC)assert(!mqtt_sync_canvas(&machine,1)||!machine.connected);
+        }
+        if(e->page&&t%3==0){
+            if(mode==HTTP_POLLS)
+                request_control_http("GET","/api/printer","X-CC2-Motion: 1\r\n","","200 OK");
+            else if(!mqtt_motion_fresh(&machine)||poll_clock-machine.motion_snapshot_at>=10)
+                mqtt_refresh_motion_snapshot(&machine,SNAPSHOT_PAGE,mode==BASE_POLLS||dump_recovery_required);
+        }
+        if(e->press&&dump_recovery_required)(void)dump_recovery_job_active(&machine,&console);
+        registration=snapshot=ping=0;
+        if(machine.connected){
+            char buf[4096];
+            ssize_t n=recv(pair[1],buf,sizeof(buf),MSG_DONTWAIT);
+            if(n>0){
+                registration=memmem(buf,(size_t)n,"api_register",12)!=NULL;
+                snapshot=memmem(buf,(size_t)n,"\"method\":1002",13)!=NULL;
+                ping=memmem(buf,(size_t)n,"\"PING\"",6)!=NULL;
+            }
+        }
+        if(veto&&dump_recovery_required){
+            /* Observing the veto must not send another snapshot request. */
+            int fd=machine.fd;
+            machine.fd=-1;
+            veto[t]=!!dump_recovery_job_active(&machine,&console);
+            machine.fd=fd;
+        }
+    }
+    if(mode==HTTP_POLLS){
+        assert(machine.registered&&machine.snapshot_len&&machine.job_status_active);
+        action("system:heaters_off","409 Conflict");
+        request_action("/api/recovery/reboot","REBOOT_AFTER_EMERGENCY","409 Conflict");
+        assert(!reboot_pending);
+        /* Status 1 alone cannot distinguish idle from a paused print. */
+        publish_test_status(pair[1],own,poll_reply[0]);
+        assert(dump_recovery_job_active(&machine,&console)==DUMP_JOB_UNKNOWN);
+        const char *idle=synced?motion_idle_snapshot:
+            "{\"method\":1002,\"result\":{\"machine_status\":{\"status\":1},\"print_status\":{\"state\":\"\"}}}";
+        publish_test_status(pair[1],own,idle);
+        assert(!dump_recovery_job_active(&machine,&console));
+    }
+    dump_recovery_required=0;
+    if(machine.connected)close(pair[1]);
+    mqtt_close(&machine);
+    poll_clock=0;
+}
+
+static void dump_recovery_closed_pages(int sync) {
+    struct poll_event events[POLL_SECONDS]={0};
+    int recovery=260, reconnect=recovery+33;
+    for(int t=0;t<reconnect+120;t++){
+        events[t].page=t<recovery;
+        events[t].silent=t<reconnect;
+        events[t].down=t==1||(t>=reconnect-3&&t<reconnect);
+        events[t].job=t>=reconnect;
+        events[t].sync=sync&&t==reconnect+20;
+    }
+    run_poll_timeline(events,reconnect+120,recovery,0,HTTP_POLLS,NULL);
+}
+
+static void dump_recovery_poll_timelines(void) {
+    for(unsigned i=0;i<=32;i++){
+        unsigned seed=i?i-1:2683;
+        struct poll_event events[POLL_SECONDS]={0};
+        int recovery=poll_timeline(events,seed);
+        unsigned attempts=random()%2?9:0;
+        unsigned char base[POLL_SECONDS]={0},actual[POLL_SECONDS]={0};
+        run_poll_timeline(events,POLL_SECONDS,recovery,attempts,BASE_POLLS,base);
+        for(int mode=RECOVERY_POLLS;mode<=RECOVERY_SYNC;mode++){
+            run_poll_timeline(events,POLL_SECONDS,recovery,attempts,mode,actual);
+            for(int t=recovery;t<POLL_SECONDS;t++){
+                if(base[t]&&!actual[t])fprintf(stderr,"Lost job veto at seed %u, second %d, mode %d\n",seed,t,mode);
+                assert(!base[t]||actual[t]);
+            }
+        }
+    }
+}

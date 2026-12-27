@@ -115,6 +115,8 @@ int mqtt_load_config(mqtt_client *c, const char *path) {
 }
 
 static void invalidate_motion(mqtt_client *c) {
+    c->job_request=JOB_NO_REQUEST;
+    if(c->job_poll_gap)c->job_poll_gap=JOB_POLL_GAP;
     c->motion_snapshot_at = 0;
     c->motion_status_at = c->motion_temperature_at = c->motion_target_at = 0;
     memset(c->motion_position_at,0,sizeof(c->motion_position_at));
@@ -191,7 +193,16 @@ int mqtt_refresh_motion_snapshot(mqtt_client *c,enum mqtt_snapshot_source source
     if(c->fd<0||!c->connected||!c->registered||!c->serial[0])return 0;
     time_t now=time(NULL),last=c->last_snapshot_request;
     if(now<c->discovery_ready_at)return 0;
-    if(last&&now-last<10)return source==SNAPSHOT_ACTION;
+    /* A page can use every throttle slot. Let the next poll serve a
+     * refused action. Repeated presses share a pending request. */
+    int throttled=last&&now-last<10;
+    if(dump_recovery&&source==SNAPSHOT_ACTION&&c->job_poll_gap&&
+       (!throttled||c->job_request==JOB_NO_REQUEST)){
+        if(!mqtt_recent(c->job_request_at,now))c->job_poll_gap=JOB_POLL_GAP;
+        c->job_request=JOB_REQUEST_DUE;
+        c->job_request_at=now;
+    }
+    if(throttled)return source==SNAPSHOT_ACTION;
 
     /* Only ordinary polling can spend the last chance to check the job.
      * During recovery pages keep the shared throttle and missing snapshots
@@ -201,18 +212,22 @@ int mqtt_refresh_motion_snapshot(mqtt_client *c,enum mqtt_snapshot_source source
         if(discovery_due(c->automatic_snapshot_attempts,last,now))
             c->automatic_snapshot_attempts++;
         else if(dump_recovery&&c->automatic_snapshot_attempts>=DISCOVERY_LIMIT&&(!last||now-last>=60))
-            c->job_poll_gap=1;
+            c->job_poll_gap=JOB_POLL_GAP;
         else return 0;
     }else if(source==SNAPSHOT_PAGE&&!dump_recovery){
         if((!c->snapshot_len&&c->automatic_snapshot_attempts<DISCOVERY_LIMIT)||
            !discovery_due(c->unanswered_motion_polls,last,now)){
-            c->job_poll_gap=1;
+            c->job_poll_gap=JOB_POLL_GAP;
             return 0;
         }
         c->unanswered_motion_polls++;
     }
     c->last_snapshot_request=now;
-    return send_snapshot_request(c)==0;
+    int verify=dump_recovery&&source!=SNAPSHOT_DISCOVERY&&c->job_request==JOB_REQUEST_DUE;
+    c->job_request=JOB_NO_REQUEST;
+    if(send_snapshot_request(c)<0)return 0;
+    if(verify)c->job_request=JOB_REQUEST_SENT;
+    return 1;
 }
 
 int mqtt_request_canvas(mqtt_client *c) {
@@ -241,11 +256,11 @@ int mqtt_sync_canvas(mqtt_client *c,int dump_recovery) {
          * cached job into an incomplete idle report (no print state). */
         if(c->automatic_registration_attempts>=DISCOVERY_LIMIT){
             c->automatic_registration_attempts=0;
-            c->job_poll_gap=1;
+            c->job_poll_gap=JOB_POLL_GAP;
         }
         if((c->job_status_active||c->job_state_active)&&c->automatic_snapshot_attempts){
             c->automatic_snapshot_attempts=0;
-            c->job_poll_gap=1;
+            c->job_poll_gap=JOB_POLL_GAP;
         }
     }
     return c->registered ? mqtt_request_canvas(c) : 0;
@@ -944,13 +959,24 @@ static int update_state(mqtt_client *c,const char *json,size_t len,const ng_json
         pe_observe(c->events,PE_MQTT,observed,ng_string(doc,print,"uuid"),tray);
     }
     c->last_message=now; c->messages++;
+    /* A job update between confirmations invalidates the first one. */
+    if(c->job_poll_gap&&(c->job_status_active||c->job_state_active))
+        c->job_poll_gap=JOB_POLL_GAP;
     if(snapshot){
         capture_snapshot(c,json,len);
         c->unanswered_motion_polls=0;
         c->snapshot_wait_until_ms=0;
-        /* A paused job can also report machine status 1. After a gap
-         * require the own reply to include print state (empty means idle). */
-        if(status==1&&state&&!c->job_state_active)c->job_poll_gap=0;
+        /* An extra idle reply may precede a new job during a disconnect.
+         * Require two consecutive fresh checks prompted by recovery actions.
+         * Status 1 during pause is unconfirmed, so require print state too. */
+        if(c->job_poll_gap){
+            if(c->job_request==JOB_REQUEST_SENT&&mqtt_recent(c->job_request_at,now)&&
+               status==1&&state&&!c->job_state_active){
+                c->job_poll_gap=c->job_poll_gap==JOB_IDLE_ONCE&&mqtt_recent(c->motion_snapshot_at,now)
+                    ?JOB_CHECKED:JOB_IDLE_ONCE;
+            }else c->job_poll_gap=JOB_POLL_GAP;
+        }
+        if(c->job_request==JOB_REQUEST_SENT)c->job_request=JOB_NO_REQUEST;
         c->motion_snapshot_at=c->job_telemetry_at=now;
     }else if(envelope_method==6000&&c->job_telemetry_at){
         c->job_telemetry_at=now;

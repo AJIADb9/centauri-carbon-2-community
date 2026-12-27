@@ -1057,7 +1057,8 @@ static void dump_recovery_disconnected(void) {
     mqtt_tick(&machine,dump_recovery_required);
     expect_snapshot_request(pair[1]);
     publish_test_status(pair[1],own,motion_idle_snapshot);
-    assert(!dump_recovery_job_active(&machine,&console));
+    /* Sync's discovery reply alone must not release a cached job veto. */
+    assert(dump_recovery_job_active(&machine,&console)==DUMP_JOB_UNKNOWN);
     dump_recovery_required=0;
     close(pair[1]);
     mqtt_close(&machine);
@@ -1276,8 +1277,16 @@ int main(int argc, char **argv) {
         dump_recovery_closed_pages(1);
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "dump-recovery-second-job")) {
+        dump_recovery_second_job();
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "dump-recovery-poll-timelines")) {
-        dump_recovery_poll_timelines();
+        if(argc==4){
+            unsigned first,end;
+            assert(sscanf(argv[2],"%u",&first)==1&&sscanf(argv[3],"%u",&end)==1&&first<end);
+            dump_recovery_poll_timelines(first,end);
+        }else dump_recovery_poll_sample();
         return 0;
     }
     if (argc > 1 && !strcmp(argv[1], "dump-recovery-sync-during-print")) {
@@ -1413,7 +1422,8 @@ int main(int argc, char **argv) {
     mqtt_motion_poll_budget();
     dump_recovery_closed_pages(0);
     dump_recovery_closed_pages(1);
-    dump_recovery_poll_timelines();
+    dump_recovery_second_job();
+    dump_recovery_poll_sample();
     dump_recovery_sync_during_print();
     dump_recovery_disconnected();
     mqtt_motion_first_press();

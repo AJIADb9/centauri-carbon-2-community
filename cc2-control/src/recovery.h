@@ -37,7 +37,7 @@ static int native_job_active(void) {
 }
 
 enum { DUMP_JOB_ACTIVE = 1, DUMP_JOB_UNKNOWN };
-#define DUMP_JOB_UNKNOWN_MESSAGE "Job state unknown. Check MQTT and use Sync. Emergency stop remains available."
+#define DUMP_JOB_UNKNOWN_MESSAGE "Job state unknown. Check MQTT and use Sync. If idle, retry every 10 seconds for two checks. Emergency stop remains available."
 
 static int dump_recovery_job_active(mqtt_client *mqtt, const console_state *console) {
     if (console && atomic_load(&console->emergency_sent)) return 0;

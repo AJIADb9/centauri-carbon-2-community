@@ -39,7 +39,10 @@ typedef struct {
     int registered;
     int register_sent;
     unsigned int unanswered_motion_polls;
-    int job_poll_gap; /* A missed check may have hidden a print or pause. */
+    /* After a missed job check, discovery alone cannot establish idle. */
+    enum { JOB_CHECKED, JOB_POLL_GAP, JOB_IDLE_ONCE } job_poll_gap;
+    enum { JOB_NO_REQUEST, JOB_REQUEST_DUE, JOB_REQUEST_SENT } job_request;
+    time_t job_request_at;
     long long snapshot_wait_until_ms;
     time_t last_registration_request;
     time_t last_snapshot_request;

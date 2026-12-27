@@ -65,15 +65,18 @@ static int poll_timeline(struct poll_event *events,unsigned seed) {
     return recovery;
 }
 
-enum poll_mode { BASE_POLLS, RECOVERY_POLLS, RECOVERY_SYNC, HTTP_POLLS };
+enum poll_mode { BASE_POLLS, RECOVERY_POLLS, RECOVERY_SYNC, HTTP_POLLS, HTTP_SECOND_JOB };
+/* Keep the job fields from captured method 1002 replies, including the
+ * empty idle state. A missing field exercises a different recovery guard. */
 static const char *const poll_reply[]={
-    "{\"method\":1002,\"result\":{\"machine_status\":{\"status\":1}}}",
-    "{\"method\":1002,\"result\":{\"machine_status\":{\"status\":2},\"print_status\":{\"state\":\"printing\"}}}",
-    "{\"method\":1002,\"result\":{\"machine_status\":{\"status\":1},\"print_status\":{\"state\":\"paused\"}}}"
+    "{\"method\":1002,\"id\":1002,\"result\":{\"error_code\":0,\"machine_status\":{\"status\":1,\"sub_status\":0},\"print_status\":{\"state\":\"\"}}}",
+    "{\"method\":1002,\"id\":1002,\"result\":{\"error_code\":0,\"machine_status\":{\"status\":2},\"print_status\":{\"state\":\"printing\"}}}",
+    "{\"method\":1002,\"id\":1002,\"result\":{\"error_code\":0,\"machine_status\":{\"status\":2,\"sub_status\":2501},\"print_status\":{\"state\":\"paused\"}}}"
 };
+static const char poll_missing_state[]="{\"method\":1002,\"result\":{\"machine_status\":{\"status\":1}}}";
 
 static void run_poll_timeline(const struct poll_event *events,int seconds,int recovery,
-                              unsigned attempts,enum poll_mode mode,unsigned char *veto) {
+                              unsigned attempts,enum poll_mode mode,const char *idle,unsigned char *veto) {
     int pair[2],registration=0,snapshot=0,ping=0;
     const char *own="elegoo/test/control/api_response";
     poll_clock=1800000000;
@@ -81,7 +84,7 @@ static void run_poll_timeline(const struct poll_event *events,int seconds,int re
     machine.canvas_discovery_complete=1;
     machine.last_ping=machine.last_app_ping=poll_clock;
     machine.automatic_snapshot_attempts=attempts;
-    publish_test_status(pair[1],own,motion_idle_snapshot);
+    publish_test_status(pair[1],own,mode==HTTP_SECOND_JOB?poll_reply[1]:poll_reply[0]);
     int synced=0;
     for(int t=0;t<seconds;t++){
         const struct poll_event *e=&events[t];
@@ -101,7 +104,8 @@ static void run_poll_timeline(const struct poll_event *events,int seconds,int re
             if(registration&&!e->forgotten)
                 publish_test_status(pair[1],"elegoo/test/control/register_response",
                                     "{\"client_id\":\"control\",\"error\":\"ok\"}");
-            if(snapshot&&!e->silent&&!e->forgotten)publish_test_status(pair[1],own,poll_reply[e->job]);
+            if(snapshot&&!e->silent&&!e->forgotten)
+                publish_test_status(pair[1],own,e->job?poll_reply[e->job]:idle);
             if(ping&&!e->forgotten)publish_test_status(pair[1],own,"{\"type\":\"PONG\"}");
             if(e->bad)publish_test_status(pair[1],"elegoo/test/api_status","{\"machine_status\":");
             if(e->delta)publish_test_status(pair[1],"elegoo/test/api_status",e->job?
@@ -137,6 +141,16 @@ static void run_poll_timeline(const struct poll_event *events,int seconds,int re
                 ping=memmem(buf,(size_t)n,"\"PING\"",6)!=NULL;
             }
         }
+        if(mode==HTTP_SECOND_JOB){
+            /* First discovery goes unanswered. Only the slow retry sees idle. */
+            if(t<=81)assert(snapshot==(t==21||t==81));
+            if(t==82)assert(machine.snapshot_len&&!machine.job_status_active&&!machine.job_state_active);
+            if(t==206||t==222){
+                action("system:heaters_off","409 Conflict");
+                request_action("/api/recovery/reboot","REBOOT_AFTER_EMERGENCY","409 Conflict");
+                assert(!reboot_pending);
+            }
+        }
         if(veto&&dump_recovery_required){
             /* Observing the veto must not send another snapshot request. */
             int fd=machine.fd;
@@ -150,12 +164,20 @@ static void run_poll_timeline(const struct poll_event *events,int seconds,int re
         action("system:heaters_off","409 Conflict");
         request_action("/api/recovery/reboot","REBOOT_AFTER_EMERGENCY","409 Conflict");
         assert(!reboot_pending);
-        /* Status 1 alone cannot distinguish idle from a paused print. */
-        publish_test_status(pair[1],own,poll_reply[0]);
-        assert(dump_recovery_job_active(&machine,&console)==DUMP_JOB_UNKNOWN);
-        const char *idle=synced?motion_idle_snapshot:
-            "{\"method\":1002,\"result\":{\"machine_status\":{\"status\":1},\"print_status\":{\"state\":\"\"}}}";
-        publish_test_status(pair[1],own,idle);
+        expect_snapshot_request(pair[1]);
+        publish_test_status(pair[1],own,poll_missing_state);
+        /* Verify the idle recovery path with and without a polling page.
+         * A refused press inside the throttle can use the next page poll. */
+        for(int check=0;check<2;check++){
+            if(!synced)poll_clock+=10;
+            action("system:heaters_off","Job state unknown");
+            if(synced){
+                poll_clock+=12;
+                request_control_http("GET","/api/printer","X-CC2-Motion: 1\r\n","","200 OK");
+            }
+            expect_snapshot_request(pair[1]);
+            publish_test_status(pair[1],own,poll_reply[0]);
+        }
         assert(!dump_recovery_job_active(&machine,&console));
     }
     dump_recovery_required=0;
@@ -174,23 +196,45 @@ static void dump_recovery_closed_pages(int sync) {
         events[t].job=t>=reconnect;
         events[t].sync=sync&&t==reconnect+20;
     }
-    run_poll_timeline(events,reconnect+120,recovery,0,HTTP_POLLS,NULL);
+    run_poll_timeline(events,reconnect+120,recovery,0,HTTP_POLLS,poll_reply[0],NULL);
 }
 
-static void dump_recovery_poll_timelines(void) {
-    for(unsigned i=0;i<=32;i++){
-        unsigned seed=i?i-1:2683;
+static void dump_recovery_second_job(void) {
+    /* A was cached before the first disconnect. B starts during the next
+     * disconnect. No page, Sync or user action between the two jobs. */
+    struct poll_event events[POLL_SECONDS]={0};
+    for(int t=0;t<=222;t++){
+        events[t].down=(t>=1&&t<5)||(t>=200&&t<210);
+        events[t].silent=t<81;
+        events[t].job=t>=205;
+    }
+    run_poll_timeline(events,223,0,9,HTTP_SECOND_JOB,poll_reply[0],NULL);
+}
+
+/* Replay both the captured idle shape and a partial reply accepted on base. */
+static void dump_recovery_poll_timelines(unsigned first,unsigned end) {
+    for(unsigned seed=first;seed<end;seed++){
         struct poll_event events[POLL_SECONDS]={0};
         int recovery=poll_timeline(events,seed);
         unsigned attempts=random()%2?9:0;
-        unsigned char base[POLL_SECONDS]={0},actual[POLL_SECONDS]={0};
-        run_poll_timeline(events,POLL_SECONDS,recovery,attempts,BASE_POLLS,base);
-        for(int mode=RECOVERY_POLLS;mode<=RECOVERY_SYNC;mode++){
-            run_poll_timeline(events,POLL_SECONDS,recovery,attempts,mode,actual);
-            for(int t=recovery;t<POLL_SECONDS;t++){
-                if(base[t]&&!actual[t])fprintf(stderr,"Lost job veto at seed %u, second %d, mode %d\n",seed,t,mode);
-                assert(!base[t]||actual[t]);
+        for(int partial=0;partial<=1;partial++){
+            unsigned char base[POLL_SECONDS]={0},actual[POLL_SECONDS]={0};
+            const char *idle=partial?poll_missing_state:poll_reply[0];
+            run_poll_timeline(events,POLL_SECONDS,recovery,attempts,BASE_POLLS,idle,base);
+            for(int mode=RECOVERY_POLLS;mode<=RECOVERY_SYNC;mode++){
+                run_poll_timeline(events,POLL_SECONDS,recovery,attempts,mode,idle,actual);
+                for(int t=recovery;t<POLL_SECONDS;t++){
+                    if(base[t]&&!actual[t])
+                        fprintf(stderr,"Lost job veto at seed %u, second %d, mode %d, partial %d\n",
+                                seed,t,mode,partial);
+                    assert(!base[t]||actual[t]);
+                }
             }
         }
     }
+}
+
+static void dump_recovery_poll_sample(void) {
+    dump_recovery_poll_timelines(2683,2684);
+    dump_recovery_poll_timelines(0,32);
 }

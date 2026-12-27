@@ -52,8 +52,10 @@ int main(void){
  requests=c.canvas_request_attempts;c.canvas_material_read_at=clock_now+1;
  mqtt_tick(&c,0);drain();assert(c.canvas_request_attempts==requests);
  clock_now++;mqtt_tick(&c,0);drain();assert(c.canvas_request_attempts==requests+1&&!c.canvas_material_read_at);
- /* Sync can rearm an exhausted registration without an application session. */
+ /* Only outside dump recovery can Sync rearm registration. */
  c.registered=0;c.canvas_discovery_complete=0;c.automatic_registration_attempts=9;
+ mqtt_discovery_diagnostic(&c,status,sizeof(status));assert(strstr(status,"Sync outside dump recovery"));
+ assert(mqtt_sync_canvas(&c,1)==-1&&c.automatic_registration_attempts==9);
  assert(!mqtt_sync_canvas(&c,0));clock_now+=15;mqtt_tick(&c,0);drain();assert(c.automatic_registration_attempts==1);
  /* Another client's Canvas reply completes discovery during the settle delay of an
   * unregistered session: registration still follows, Canvas requests do not. */

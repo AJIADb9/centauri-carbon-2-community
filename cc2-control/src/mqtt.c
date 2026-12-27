@@ -116,7 +116,7 @@ int mqtt_load_config(mqtt_client *c, const char *path) {
 
 static void invalidate_motion(mqtt_client *c) {
     c->job_request=JOB_NO_REQUEST;
-    if(c->job_poll_gap)c->job_poll_gap=JOB_POLL_GAP;
+    if(c->last_skipped_poll)c->job_poll_gap=JOB_POLL_GAP;
     c->motion_snapshot_at = 0;
     c->motion_status_at = c->motion_temperature_at = c->motion_target_at = 0;
     memset(c->motion_position_at,0,sizeof(c->motion_position_at));
@@ -190,33 +190,37 @@ static int discovery_due(unsigned int attempts,time_t last,time_t now) {
 }
 
 int mqtt_refresh_motion_snapshot(mqtt_client *c,enum mqtt_snapshot_source source,int dump_recovery) {
-    if(c->fd<0||!c->connected||!c->registered||!c->serial[0])return 0;
     time_t now=time(NULL),last=c->last_snapshot_request;
-    if(now<c->discovery_ready_at)return 0;
-    /* A page can use every throttle slot. Let the next poll serve a
-     * refused action. Repeated presses share a pending request. */
+    if(source==SNAPSHOT_PAGE)c->motion_page_at=now;
+    if(c->fd<0||!c->connected||!c->registered||!c->serial[0]||now<c->discovery_ready_at)return 0;
+
+    /* Keep the same automatic request times when a page hits its limit.
+     * Skipping a page must not spend a discovery attempt in its place.
+     * Only a real send can throttle a manual motion command. */
+    if((dump_recovery||source!=SNAPSHOT_ACTION)&&c->last_skipped_poll>last)
+        last=c->last_skipped_poll;
     int throttled=last&&now-last<10;
-    if(dump_recovery&&source==SNAPSHOT_ACTION&&c->job_poll_gap&&
-       (!throttled||c->job_request==JOB_NO_REQUEST)){
-        if(!mqtt_recent(c->job_request_at,now))c->job_poll_gap=JOB_POLL_GAP;
-        c->job_request=JOB_REQUEST_DUE;
-        c->job_request_at=now;
+    int polling=mqtt_recent(c->motion_page_at,now);
+    if(dump_recovery&&source==SNAPSHOT_ACTION&&c->job_poll_gap){
+        /* Only a stale cached job would normally prompt a request. For
+         * an extra check, share the next page poll if one is active. */
+        if(!throttled||c->job_request==JOB_NO_REQUEST)c->job_request=JOB_REQUEST_DUE;
+        int stale_job=!mqtt_job_session_live(c,now)&&(c->job_status_active||c->job_state_active);
+        if(polling&&!stale_job)return 0;
     }
     if(throttled)return source==SNAPSHOT_ACTION;
 
-    /* Only ordinary polling can spend the last chance to check the job.
-     * During recovery pages keep the shared throttle and missing snapshots
-     * keep the slow discovery interval even with every page closed. */
     if(source==SNAPSHOT_DISCOVERY){
         if(c->snapshot_len)return 0;
         if(discovery_due(c->automatic_snapshot_attempts,last,now))
             c->automatic_snapshot_attempts++;
-        else if(dump_recovery&&c->automatic_snapshot_attempts>=DISCOVERY_LIMIT&&(!last||now-last>=60))
-            c->job_poll_gap=JOB_POLL_GAP;
-        else return 0;
+        else if(!dump_recovery||!c->job_poll_gap||polling||(last&&now-last<60))
+            return 0;
+        /* After a missed poll and with pages closed, keep checking at
+         * the slow rate. These replies cannot confirm an idle printer. */
     }else if(source==SNAPSHOT_PAGE&&!dump_recovery){
-        if((!c->snapshot_len&&c->automatic_snapshot_attempts<DISCOVERY_LIMIT)||
-           !discovery_due(c->unanswered_motion_polls,last,now)){
+        if(!discovery_due(c->unanswered_motion_polls,c->last_snapshot_request,now)){
+            c->last_skipped_poll=now;
             c->job_poll_gap=JOB_POLL_GAP;
             return 0;
         }
@@ -241,28 +245,17 @@ int mqtt_request_canvas(mqtt_client *c) {
     return result;
 }
 
-/* Bound each automatic discovery phase independently. Transport reconnects must
- * not restart an exhausted budget. Explicit Sync is the recovery action. */
+/* Only an explicit Sync outside dump recovery restarts discovery. */
 int mqtt_sync_canvas(mqtt_client *c,int dump_recovery) {
     if(!c||c->fd<0||!c->connected||!c->serial[0])return -1;
+    /* A recovery Sync is Canvas-only. Restarting either registration or
+     * snapshot discovery changes which job replies a later session sees. */
+    if(dump_recovery)return mqtt_request_canvas(c);
     c->unanswered_motion_polls=0;
     c->automatic_canvas_attempts=0;
-    if(!dump_recovery){
-        c->automatic_registration_attempts=c->automatic_snapshot_attempts=0;
-        c->last_snapshot_request=0;
-        c->discovery_ready_at=time(NULL)+DISCOVERY_SETTLE_SECONDS;
-    }else{
-        /* Never move an in-progress job check. Extra retries can turn a
-         * cached job into an incomplete idle report (no print state). */
-        if(c->automatic_registration_attempts>=DISCOVERY_LIMIT){
-            c->automatic_registration_attempts=0;
-            c->job_poll_gap=JOB_POLL_GAP;
-        }
-        if((c->job_status_active||c->job_state_active)&&c->automatic_snapshot_attempts){
-            c->automatic_snapshot_attempts=0;
-            c->job_poll_gap=JOB_POLL_GAP;
-        }
-    }
+    c->automatic_registration_attempts=c->automatic_snapshot_attempts=0;
+    c->last_snapshot_request=0;
+    c->discovery_ready_at=time(NULL)+DISCOVERY_SETTLE_SECONDS;
     return c->registered ? mqtt_request_canvas(c) : 0;
 }
 
@@ -288,7 +281,7 @@ static void recover_registration(mqtt_client *c) {
 
 size_t mqtt_discovery_diagnostic(const mqtt_client *c,char *out,size_t capacity) {
     const char *state=!c->connected?"disconnected":c->canvas_discovery_complete&&c->registered?"complete":
-        (!c->registered&&c->automatic_registration_attempts>=DISCOVERY_LIMIT)||
+        !c->registered&&c->automatic_registration_attempts>=DISCOVERY_LIMIT?"registration exhausted (Sync outside dump recovery)":
         (c->registered&&c->automatic_canvas_attempts>=DISCOVERY_LIMIT)?"exhausted; use Sync":
         time(NULL)<c->discovery_ready_at?"settling":"discovering";
     int n=snprintf(out,capacity,
@@ -960,21 +953,21 @@ static int update_state(mqtt_client *c,const char *json,size_t len,const ng_json
     }
     c->last_message=now; c->messages++;
     /* A job update between confirmations invalidates the first one. */
-    if(c->job_poll_gap&&(c->job_status_active||c->job_state_active))
+    if(c->job_poll_gap&&(c->job_status_active||c->job_state_active)){
         c->job_poll_gap=JOB_POLL_GAP;
+        c->job_request=JOB_NO_REQUEST;
+    }
     if(snapshot){
         capture_snapshot(c,json,len);
         c->unanswered_motion_polls=0;
         c->snapshot_wait_until_ms=0;
-        /* An extra idle reply may precede a new job during a disconnect.
-         * Require two consecutive fresh checks prompted by recovery actions.
-         * Status 1 during pause is unconfirmed, so require print state too. */
+        /* Only a reply requested after a refusal can advance a check.
+         * Other idle replies leave it alone, however long the operator
+         * takes to retry. A partial or busy snapshot breaks the sequence. */
         if(c->job_poll_gap){
-            if(c->job_request==JOB_REQUEST_SENT&&mqtt_recent(c->job_request_at,now)&&
-               status==1&&state&&!c->job_state_active){
-                c->job_poll_gap=c->job_poll_gap==JOB_IDLE_ONCE&&mqtt_recent(c->motion_snapshot_at,now)
-                    ?JOB_CHECKED:JOB_IDLE_ONCE;
-            }else c->job_poll_gap=JOB_POLL_GAP;
+            if(status!=1||!state||c->job_state_active)c->job_poll_gap=JOB_POLL_GAP;
+            else if(c->job_request==JOB_REQUEST_SENT&&mqtt_recent(c->last_snapshot_request,now))
+                c->job_poll_gap=c->job_poll_gap==JOB_IDLE_ONCE?JOB_CHECKED:JOB_IDLE_ONCE;
         }
         if(c->job_request==JOB_REQUEST_SENT)c->job_request=JOB_NO_REQUEST;
         c->motion_snapshot_at=c->job_telemetry_at=now;

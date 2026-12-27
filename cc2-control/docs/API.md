@@ -307,12 +307,16 @@ clear it via the appropriate printer unload procedure before attempting ordinary
 
 ## Canvas refresh
 
-`POST /api/canvas/refresh` asks the printer for its Canvas state again (MQTT method 2005) and restarts the
-automatic discovery attempts. It carries no Canvas data itself: read the result with `GET /api/canvas`. It answers
-`202` with `{"accepted":true,"method":2005}`, or `503` with `{"accepted":false,"error":"MQTT API client is not
-ready"}` when there is no MQTT connection or the printer serial is not known. While the application is not yet
-registered with the printer no 2005 request is sent: the reply is still `202`, and the registration and Canvas
-discovery start again instead.
+`POST /api/canvas/refresh` (Sync) requests Canvas state over MQTT method 2005.
+Read the result with `GET /api/canvas`. The response is `202` with
+`{"accepted":true,"method":2005}` on acceptance. A missing MQTT connection,
+unknown printer serial or failed send gives `503` with
+`{"accepted":false,"error":"MQTT API client is not ready"}`.
+
+| Sync | Normal operation | Filament dump recovery |
+| --- | --- | --- |
+| Registered | Send method 2005 and restart automatic discovery. | Send method 2005 only. |
+| Connected with a known serial but unregistered | Return `202` and restart discovery without sending method 2005. | Return `503` and leave registration attempts unchanged. |
 
 ## Runout: continue from another Canvas slot
 
@@ -1973,8 +1977,9 @@ None of these changes anything, and none asks for a LAN code.
 
 - `GET /api/snapshot` returns the printer's last MQTT information reply (method 1002) as the printer sent it, or
   `{"available":false}` when none has been stored. A reply that does not fit the buffer is not stored.
-- `GET /api/mqtt-diagnostic` returns plain text: the Canvas discovery state (`disconnected`, `settling`,
-  `discovering`, `complete` or `exhausted; use Sync`) with the MQTT connection and request counters, followed by the
+- `GET /api/mqtt-diagnostic` returns the Canvas discovery state (`disconnected`, `settling`,
+  `discovering`, `complete`, `registration exhausted (Sync outside dump recovery)` or `exhausted; use Sync`)
+  with the MQTT connection and request counters in plain text, followed by the
   most recent MQTT messages the service kept, one per line. The kept messages start again when their buffer is full.
 - `GET /api/rfid/lifecycle/scan-readiness`, `GET /api/rfid/lifecycle/restore-readiness` and
   `GET /api/rfid/lifecycle/host-restore-readiness` answer `200` with `{"ready":true}` or `{"ready":false}`, for the
@@ -2025,22 +2030,23 @@ Queued telemetry has a separate allowance of up to one second to drain.
 
 Every UI page sends `X-CC2-Motion: 1` on its normal `GET /api/printer` poll.
 Control requests a refresh when the snapshot reaches 10 seconds old or motion
-freshness is lost. Outside dump recovery, MQTT discovery gets the first nine
-attempts when there is no snapshot. These count across reconnects, even when
-answered. Once a snapshot exists or discovery has used all nine attempts, all
-tabs share a limit of nine consecutive unanswered page refreshes. The first
-six require at least 10 seconds since the last snapshot request. The last
-three require at least 60 seconds. A valid method 1002 reply for Control's
-own session resets the page limit. Sync (`POST /api/canvas/refresh`) normally
-resets both limits. An explicit motion action can still request a refresh
-after both limits, subject to the 10-second throttle and normal motion checks.
+freshness is lost. Requests require a settled, registered MQTT session.
+Discovery and page polls share a 10-second throttle but count attempts
+separately across reconnects.
 
-During dump recovery, page polls bypass both limits and keep the 10-second
-throttle. With no snapshot, automatic discovery continues every 60 seconds
-after the ninth attempt, even with all pages closed. Requests still require
-a settled, registered session. Sync preserves the settle deadline and last
-request time. It can restart exhausted registration and rearm snapshot
-discovery for a cached print or pause.
+| Snapshot request | Normal operation | Filament dump recovery |
+| --- | --- | --- |
+| Automatic discovery with no snapshot | Nine attempts, including answered requests. | Same nine attempts. After a skipped page check, discovery can continue at 60-second intervals while no page is polling and the job check is outstanding. |
+| Page poll, with or without a snapshot | All tabs share nine unanswered requests. | No page limit. The 10-second throttle still applies. |
+| Sync | Reset both limits and restart the settle delay. | Preserve both limits, the settle deadline and request times. |
+
+For each limit, the first six requests need at least 10 seconds since the
+last snapshot request and the final three need at least 60 seconds. A valid
+method 1002 reply to Control resets the page limit. When the limit skips an
+otherwise eligible page check, Control reserves its time slot so discovery
+does not spend an attempt there. An explicit motion command can still ask
+for a snapshot 10 seconds after the last actual request, subject to normal
+motion checks.
 
 ### Dump snapped filament
 
@@ -2049,27 +2055,27 @@ discovery for a cached print or pause.
 - The owner stops heartbeats on Cancel or page exit and posts dump_filament:cancel:<owner> to /api/control. An observer can still post dump_filament:cancel to stop the current run. A submitted step can finish. Heartbeat expiry covers a lost cancellation request.
 - If a step may have started and completion is uncertain, the backend tries a fresh M400 up to three times. Exhaustion returns running=false and reason=recovery, and keeps motion gated across CC2 Control restarts on the same printer boot. The recovery marker records the kernel boot ID. POST dump_filament:retry_completion to /api/control to try one fresh M400. Only confirmed completion or reboot releases the gate. Emergency stop stays available.
 - In dump-only recovery, a printing or paused job blocks `system:heaters_off` and the confirmed `POST /api/recovery/reboot` request with HTTP 409. If only cached MQTT data indicates an active job and live job telemetry is unavailable, both return HTTP 409 with `Job state unknown`. Control tries to refresh the snapshot and checks again before launching a delayed reboot.
-- Control remembers a skipped page check, an extra discovery retry or a
-  restart of job discovery. After such a gap, an automatic idle reply alone
-  cannot release the job veto. A new print could start during the next
-  disconnect.
-- After a gap, if the printer is idle, retry the blocked operation every
-  10 seconds. Two refusals must prompt consecutive idle checks in the same
-  registered MQTT session. A page poll can carry a pending check when the
-  throttle prevents an immediate request. Discovery replies do not count.
-  Each reply must arrive within 15 seconds of the refusal. Both refusals
-  must be at most 15 seconds apart, as must both replies. A press during
-  a pending request can share that request, so more retries may be needed.
-  Once both checks pass, retry the operation. Control never runs a refused
-  operation automatically.
-- Each check requires a method 1002 reply to Control with machine status 1
-  and an inactive `print_status.state`. The empty idle string is valid.
-  Requiring the field guards against an unconfirmed possibility that a
-  paused job could report status 1. A disconnect or invalid telemetry
-  discards a partial confirmation.
-- Dump recovery permits Sync (`POST /api/canvas/refresh`). It returns HTTP 503
-  while MQTT is disconnected. After reconnection, Sync can restart discovery.
-  Sync alone cannot release the veto. The emergency stop exemption still applies.
+- If the page limit skipped a check, Control requires two idle confirmations
+  in the same registered session. It remembers that missed check for the life
+  of the MQTT client. A disconnect, lost registration or invalid telemetry
+  requires both checks again, even after a previous release.
+- If the printer is idle, retry the refused operation. Each confirmation needs
+  a separate snapshot request prompted by a refusal. A polling page can send
+  the next check. Repeated presses may share a request. There is no maximum
+  interval between retries or between checks. Retry once both checks pass.
+  Control never runs a refused operation automatically.
+- Each reply must arrive within 15 seconds of its request and report method
+  1002 to Control with machine status 1 and an inactive `print_status.state`.
+  The empty idle string is valid. Status 1 during a pause is unconfirmed,
+  so a missing state cannot establish idle. A busy or incomplete snapshot
+  or an MQTT job report discards the first confirmation. Ordinary idle
+  replies, including discovery, neither count nor erase it.
+- A job still reported by native or MQTT telemetry continues to block both
+  operations. While job telemetry stays live, an empty state alone cannot
+  override a cached active print state.
+- [Sync](#canvas-refresh) cannot restart exhausted registration during dump
+  recovery. Without a registered session, pending idle checks must wait.
+  The emergency stop exemption still applies.
 - Reason codes are none, clear, limit, not_idle, cold, busy, sensor, rejected, cancelled, emergency and recovery. A rejected or unanswered movement is excluded from the reported total.
 
 ### Custom console buttons

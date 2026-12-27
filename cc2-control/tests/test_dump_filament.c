@@ -721,6 +721,8 @@ static void wait_for_test_console(void) {
     assert(!"test console still running");
 }
 
+#include "dump_recovery_poll_fixture.h"
+
 static void exhaust_motion_polls(int peer);
 
 static void mqtt_motion_poll_reconnects(void) {
@@ -739,7 +741,7 @@ static void mqtt_motion_poll_reconnects(void) {
                             "{\"client_id\":\"control\",\"error\":\"ok\"}");
         assert(machine.registered && !machine.snapshot_len);
         /* Session 11 is between slow discovery retries. Only the page is due. */
-        machine.last_snapshot_request=time(NULL)-(session==11?11:61);
+        poll_clock+=session==11?11:61;
         mqtt_tick(&machine,dump_recovery_required);
         assert(machine.snapshot_request_attempts==(session<=9));
         if(session==11)assert(machine.unanswered_motion_polls==9);
@@ -767,30 +769,34 @@ static void exhaust_motion_polls(int peer) {
     const char *motion="X-CC2-Motion: 1\r\n";
     unsigned int start=machine.snapshot_request_attempts;
     for(unsigned int i=0;i<9;i++){
+        poll_clock+=11;
         if(i>=6){
-            machine.last_snapshot_request=time(NULL)-11;
             request_control_http("GET","/api/printer",motion,"","200 OK");
             assert(machine.snapshot_request_attempts==start+i);
+            poll_clock+=50;
         }
-        machine.last_snapshot_request=time(NULL)-(i<6?11:61);
         request_control_http("GET","/api/printer",motion,"","200 OK");
         assert(machine.snapshot_request_attempts==start+i+1);
         expect_snapshot_request(peer);
     }
-    machine.last_snapshot_request=time(NULL)-61;
+    poll_clock+=61;
     request_control_http("GET","/api/printer",motion,"","200 OK");
     assert(machine.snapshot_request_attempts==start+9 && machine.automatic_snapshot_attempts==9);
 }
 
 static void mqtt_motion_poll_budget(void) {
+    poll_clock=1800000000;
     mqtt_motion_poll_reconnects();
     int pair[2];
     motion_status_fixture(pair);
     machine.snapshot_len=0;
     machine.motion_snapshot_at=0;
     const char *motion="X-CC2-Motion: 1\r\n";
+    machine.last_ping=machine.last_app_ping=poll_clock;
+    mqtt_tick(&machine,0);
+    expect_snapshot_request(pair[1]);
     request_control_http("GET","/api/printer",motion,"","200 OK");
-    assert(!machine.snapshot_request_attempts);
+    assert(machine.snapshot_request_attempts==1&&!machine.unanswered_motion_polls);
     machine.automatic_snapshot_attempts=9;
     /* A silent printer gets at most nine more polls, even with no snapshot. */
     exhaust_motion_polls(pair[1]);
@@ -803,12 +809,12 @@ static void mqtt_motion_poll_budget(void) {
     machine.motion_snapshot_at-=16;
     exhaust_motion_polls(pair[1]);
     publish_test_status(pair[1],"elegoo/test/control/api_response",motion_idle_snapshot);
-    machine.motion_snapshot_at-=11;
-    machine.last_snapshot_request=machine.motion_snapshot_at;
+    poll_clock+=11;
     request_control_http("GET","/api/printer",motion,"","200 OK");
-    assert(machine.snapshot_request_attempts==20 && machine.automatic_snapshot_attempts==9);
+    assert(machine.snapshot_request_attempts==21 && machine.automatic_snapshot_attempts==9);
     close(pair[1]);
     mqtt_close(&machine);
+    poll_clock=0;
 }
 
 static void mqtt_motion_first_press(void) {
@@ -1046,19 +1052,22 @@ static void dump_recovery_disconnected(void) {
     machine.fd=pair[0];
     machine.connected=1;
     machine.automatic_registration_attempts=machine.automatic_snapshot_attempts=9;
-    request_action(sync,"","202 Accepted");
-    assert(!machine.automatic_registration_attempts&&!machine.automatic_snapshot_attempts);
+    request_action(sync,"","503 Service Unavailable");
+    assert(machine.automatic_registration_attempts==9&&machine.automatic_snapshot_attempts==9);
     action("system:heaters_off","Job state unknown");
     request_action("/api/canvas/auto-refill","on","Filament dump motion completion is unconfirmed");
     publish_test_status(pair[1],"elegoo/test/control/register_response",
                         "{\"client_id\":\"control\",\"error\":\"ok\"}");
     assert(machine.registered);
     machine.discovery_ready_at=0;
+    request_action(sync,"","202 Accepted");
     mqtt_tick(&machine,dump_recovery_required);
+    assert(!machine.snapshot_request_attempts&&machine.automatic_snapshot_attempts==9);
+    /* Only the refused action requests a snapshot after registration. */
+    action("system:heaters_off","Job state unknown");
     expect_snapshot_request(pair[1]);
     publish_test_status(pair[1],own,motion_idle_snapshot);
-    /* Sync's discovery reply alone must not release a cached job veto. */
-    assert(dump_recovery_job_active(&machine,&console)==DUMP_JOB_UNKNOWN);
+    assert(!dump_recovery_job_active(&machine,&console));
     dump_recovery_required=0;
     close(pair[1]);
     mqtt_close(&machine);
@@ -1251,8 +1260,6 @@ static void stop_latch_new_job(void) {
     mqtt_close(&machine);
 }
 
-#include "dump_recovery_poll_fixture.h"
-
 int main(int argc, char **argv) {
     uds_init(&telemetry);
     machine.connected = machine.registered = machine.have_machine_status = 1;
@@ -1279,6 +1286,18 @@ int main(int argc, char **argv) {
     }
     if (argc > 1 && !strcmp(argv[1], "dump-recovery-second-job")) {
         dump_recovery_second_job();
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "dump-recovery-sync-jobs")) {
+        dump_recovery_sync_jobs();
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "dump-recovery-idle-retries")) {
+        if(argc==3){
+            int interval;
+            assert(sscanf(argv[2],"%d",&interval)==1&&interval>0&&interval<=60);
+            dump_recovery_idle_retries(interval);
+        }else for(int interval=2;interval<=30;interval++)dump_recovery_idle_retries(interval);
         return 0;
     }
     if (argc > 1 && !strcmp(argv[1], "dump-recovery-poll-timelines")) {
@@ -1423,6 +1442,11 @@ int main(int argc, char **argv) {
     dump_recovery_closed_pages(0);
     dump_recovery_closed_pages(1);
     dump_recovery_second_job();
+    dump_recovery_sync_jobs();
+    dump_recovery_interrupted_checks();
+    dump_recovery_idle_retries(8);
+    dump_recovery_idle_retries(9);
+    dump_recovery_idle_retries(20);
     dump_recovery_poll_sample();
     dump_recovery_sync_during_print();
     dump_recovery_disconnected();
